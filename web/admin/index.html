@@ -1,0 +1,82 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Kumbh Capsule — Admin</title>
+  <link rel="stylesheet" href="app.css" />
+  <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>🏕️</text></svg>" />
+</head>
+<body>
+  <!-- Login screen -->
+  <div id="login-screen" class="login-screen hidden">
+    <form id="login-form" class="login-card">
+      <div class="login-brand">
+        <span class="login-logo">🏕️</span>
+        <h1>Kumbh Capsule</h1>
+        <p>Admin Console</p>
+      </div>
+      <label class="field">
+        <span>Email</span>
+        <input type="email" id="login-email" autocomplete="username" required
+               placeholder="admin@kumbhcapsule.com" />
+      </label>
+      <label class="field">
+        <span>Password</span>
+        <input type="password" id="login-password" autocomplete="current-password" required
+               placeholder="••••••••" />
+      </label>
+      <div id="login-error" class="login-error hidden"></div>
+      <button type="submit" class="btn btn-primary btn-block" id="login-submit">Sign in</button>
+    </form>
+  </div>
+
+  <!-- App shell -->
+  <div id="app-shell" class="shell hidden">
+    <aside class="sidebar" id="sidebar">
+      <div class="sidebar-brand">
+        <span class="sidebar-logo">🏕️</span>
+        <div>
+          <strong>Kumbh Capsule</strong>
+          <small>Admin Console</small>
+        </div>
+      </div>
+      <nav class="nav" id="nav">
+        <a href="#/dashboard" data-route="dashboard"><span class="nav-ico">▦</span> Dashboard</a>
+        <a href="#/bookings"  data-route="bookings"><span class="nav-ico">▤</span> Bookings</a>
+        <a href="#/checkin"   data-route="checkin"><span class="nav-ico">⚑</span> Check-in Desk</a>
+        <a href="#/tents"     data-route="tents"><span class="nav-ico">⌂</span> Tents</a>
+        <a href="#/guests"    data-route="guests"><span class="nav-ico">☺</span> Guests
+          <span class="nav-badge hidden" id="badge-passports"></span></a>
+        <a href="#/refunds"   data-route="refunds"><span class="nav-ico">₹</span> Refunds
+          <span class="nav-badge hidden" id="badge-refunds"></span></a>
+      </nav>
+      <div class="sidebar-foot">
+        <div class="who">
+          <div class="avatar" id="who-avatar">A</div>
+          <div class="who-text">
+            <strong id="who-name">Admin</strong>
+            <small id="who-email"></small>
+          </div>
+        </div>
+        <button class="btn btn-ghost btn-sm btn-block" id="logout-btn">Sign out</button>
+      </div>
+    </aside>
+
+    <main class="main">
+      <header class="topbar">
+        <button class="icon-btn only-mobile" id="menu-btn" aria-label="Menu">☰</button>
+        <h2 id="page-title">Dashboard</h2>
+        <div class="topbar-actions" id="topbar-actions"></div>
+      </header>
+      <div class="content" id="view"></div>
+    </main>
+    <div class="scrim hidden" id="scrim"></div>
+  </div>
+
+  <div id="toasts" class="toasts"></div>
+  <div id="modal-root"></div>
+
+  <script type="module" src="js/app.js"></script>
+</body>
+</html>

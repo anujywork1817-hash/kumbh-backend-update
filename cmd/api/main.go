@@ -1,0 +1,225 @@
+package main
+
+import (
+	"context"
+	"log"
+	"net/http"
+	"net/url"
+	"os"
+	"os/signal"
+	"syscall"
+	"time"
+
+	"github.com/gin-contrib/cors"
+	"github.com/gin-gonic/gin"
+	"github.com/kumbh/capsule-booking/internal/admin"
+	"github.com/kumbh/capsule-booking/internal/auth"
+	"github.com/kumbh/capsule-booking/internal/booking"
+	"github.com/kumbh/capsule-booking/internal/config"
+	"github.com/kumbh/capsule-booking/internal/database"
+	"github.com/kumbh/capsule-booking/internal/mailer"
+	"github.com/kumbh/capsule-booking/internal/middleware"
+	"github.com/kumbh/capsule-booking/internal/notify"
+	"github.com/kumbh/capsule-booking/internal/payment"
+	"github.com/kumbh/capsule-booking/internal/refund"
+	"github.com/kumbh/capsule-booking/internal/upload"
+)
+
+// isLocalhostOrigin reports whether an Origin header points at the local
+// machine on any port — used to keep local development frictionless without
+// loosening CORS in production.
+func isLocalhostOrigin(origin string) bool {
+	u, err := url.Parse(origin)
+	if err != nil {
+		return false
+	}
+	if u.Scheme != "http" && u.Scheme != "https" {
+		return false
+	}
+	switch u.Hostname() {
+	case "localhost", "127.0.0.1", "::1", "0.0.0.0":
+		return true
+	}
+	return false
+}
+
+func main() {
+	config.Load()
+	database.Connect()
+	defer database.Close()
+
+	// ── Init shared services ──────────────────────────────────────────────
+	m := mailer.New()
+	auth.Mail = m // give auth handler access to mailer for password reset
+
+	refundService := refund.NewService(database.Pool, m)
+	admin.Refunds = refundService // admin cancellations refund too
+
+	bookingHandler := booking.NewHandler(database.Pool, m, refundService)
+	paymentHandler := payment.NewHandler(database.Pool, m)
+	uploadHandler := upload.NewHandler(database.Pool)
+	notifyHandler := notify.NewHandler(database.Pool)
+	refundHandler := refund.NewHandler(refundService)
+
+	r := gin.New()
+	r.Use(middleware.Logger())
+	r.Use(middleware.Recovery())
+
+	// Production origins are always allowed. In development we additionally
+	// accept any localhost port, because the Flutter web dev server picks a
+	// random one on every run.
+	allowedOrigins := []string{
+		"https://dac5sq4jtt2j7.cloudfront.net",
+		// Add other production origins here, e.g. a custom domain later.
+	}
+	isDev := os.Getenv("APP_ENV") != "production"
+
+	r.Use(cors.New(cors.Config{
+		AllowOriginFunc: func(origin string) bool {
+			for _, o := range allowedOrigins {
+				if origin == o {
+					return true
+				}
+			}
+			if isDev && isLocalhostOrigin(origin) {
+				return true
+			}
+			return false
+		},
+		AllowMethods:     []string{"GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"},
+		AllowHeaders:     []string{"Origin", "Content-Type", "Authorization"},
+		ExposeHeaders:    []string{"Content-Length", "Content-Disposition"},
+		AllowCredentials: true,
+		MaxAge:           12 * time.Hour,
+	}))
+
+	// ── Serve uploaded passport files statically ──────────────────────────
+	r.Static("/uploads", "./uploads")
+
+	// ── Admin panel (static SPA, hash-routed) ─────────────────────────────
+	// Served from the API origin so it needs no CORS entry of its own.
+	// Visiting /admin redirects to /admin/ via gin's RedirectTrailingSlash.
+	r.Static("/admin", "./web/admin")
+
+	r.GET("/health", func(c *gin.Context) {
+		c.JSON(http.StatusOK, gin.H{"status": "ok", "time": time.Now()})
+	})
+
+	api := r.Group("/api/v1")
+
+	// ── Public auth routes ────────────────────────────────────────────────
+	authRoutes := api.Group("/auth")
+	{
+		authRoutes.POST("/register", auth.Register)
+		authRoutes.POST("/login", auth.Login)
+		authRoutes.POST("/refresh", auth.RefreshToken)
+		authRoutes.POST("/forgot-password", auth.ForgotPassword) // Step 2 ✅
+		authRoutes.POST("/reset-password", auth.ResetPassword)   // Step 2 ✅
+	}
+
+	// ── Razorpay webhook (public — authenticated by HMAC signature) ───────
+	api.POST("/payments/webhook", refundHandler.Webhook)
+
+	// ── Public tent routes ────────────────────────────────────────────────
+	tents := api.Group("/tents")
+	{
+		tents.GET("", bookingHandler.ListTents)
+		tents.GET("/availability", bookingHandler.CheckAvailability)
+		tents.GET("/:id", bookingHandler.GetTent)
+	}
+
+	// ── Protected guest routes ────────────────────────────────────────────
+	guest := api.Group("")
+	guest.Use(middleware.AuthRequired())
+	guest.PATCH("/auth/profile", auth.UpdateProfile)
+	{
+		// Profile
+		guest.GET("/auth/me", auth.Me)
+
+		// Passport upload — Step 3 ✅
+		guest.POST("/passport/upload", uploadHandler.UploadPassport)
+		guest.GET("/passport/status", uploadHandler.GetPassportStatus)
+
+		// Bookings
+		guest.POST("/bookings", bookingHandler.CreateBooking)
+		guest.GET("/bookings/my", bookingHandler.MyBookings)
+		guest.GET("/bookings/:id", bookingHandler.GetBooking)
+		guest.GET("/bookings/:id/qr", bookingHandler.GetQRCode) // Step 4 ✅
+		guest.PATCH("/bookings/:id/cancel", bookingHandler.CancelBooking)
+
+		// Payments
+		guest.POST("/payments/create-order/:booking_id", paymentHandler.CreateOrder)
+		guest.POST("/payments/verify", paymentHandler.VerifyPayment)
+
+		// Refunds — Step 6 ✅
+		guest.GET("/bookings/:id/refund-preview", refundHandler.Preview)
+		guest.GET("/bookings/:id/refund", refundHandler.GetBookingRefund)
+		guest.GET("/refunds/my", refundHandler.MyRefunds)
+		guest.GET("/refunds/:id", refundHandler.GetRefund)
+
+		// Notifications — Step 5 ✅
+		guest.POST("/notifications/token", notifyHandler.SaveToken)
+		guest.GET("/notifications", notifyHandler.GetNotifications)
+		guest.PATCH("/notifications/read-all", notifyHandler.MarkAllRead)
+	}
+
+	// ── Admin routes ──────────────────────────────────────────────────────
+	adminRoutes := api.Group("/admin")
+	adminRoutes.Use(middleware.AuthRequired())
+	adminRoutes.Use(middleware.AdminOnly())
+	{
+		adminRoutes.GET("/dashboard", admin.GetDashboard)
+
+		adminRoutes.GET("/tents", admin.ListTents)
+		adminRoutes.POST("/tents", admin.CreateTent)
+		adminRoutes.PUT("/tents/:id", admin.UpdateTent)
+		adminRoutes.PATCH("/tents/:id/toggle", admin.ToggleTentStatus)
+		adminRoutes.DELETE("/tents/:id", admin.DeleteTent)
+
+		adminRoutes.GET("/bookings", admin.ListAllBookings)
+		adminRoutes.GET("/bookings/export", admin.ExportBookingsCSV)
+		adminRoutes.GET("/bookings/:id", admin.GetBookingDetail)
+		adminRoutes.PATCH("/bookings/:id/status", admin.UpdateBookingStatus)
+		adminRoutes.PATCH("/bookings/:id/notes", admin.UpdateBookingNotes)
+		adminRoutes.POST("/bookings/:id/checkin", admin.CheckIn)
+		adminRoutes.POST("/bookings/:id/checkout", admin.CheckOut)
+
+		// QR desk check-in: scan → look up → confirm → check in
+		adminRoutes.GET("/checkin", admin.LookupByToken)
+
+		adminRoutes.GET("/users", admin.ListAllUsers)
+		adminRoutes.PATCH("/users/:id/passport", admin.ReviewPassport)
+
+		adminRoutes.GET("/refunds", refundHandler.ListAll)
+		adminRoutes.POST("/refunds/:id/retry", refundHandler.Retry)
+	}
+
+	// ── Graceful shutdown ─────────────────────────────────────────────────
+	port := os.Getenv("APP_PORT")
+	if port == "" {
+		port = "5000"
+	}
+
+	srv := &http.Server{
+		Addr:    ":" + port,
+		Handler: r,
+	}
+
+	go func() {
+		log.Printf("🚀 Server running on :%s", port)
+		if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+			log.Fatalf("Server error: %v", err)
+		}
+	}()
+
+	quit := make(chan os.Signal, 1)
+	signal.Notify(quit, syscall.SIGINT, syscall.SIGTERM)
+	<-quit
+
+	log.Println("Shutting down server...")
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	srv.Shutdown(ctx)
+	log.Println("Server stopped")
+}
+	

@@ -1,0 +1,52 @@
+services:
+  api:
+    build: .
+    ports:
+      - "8082:8080"
+    environment:
+      APP_PORT: "8080"
+      APP_ENV: "development"
+      APP_URL: "http://localhost:8082"
+      DB_HOST: "postgres"
+      DB_PORT: "5432"
+      DB_USER: "postgres"
+      DB_PASSWORD: "root"
+      DB_NAME: "kumbh_capsule"
+      DB_SSLMODE: "disable"
+      JWT_SECRET: "kumbh_super_secret_jwt_key_2025"
+      JWT_EXPIRY_HOURS: "72"
+      JWT_REFRESH_EXPIRY_HOURS: "168"
+      RAZORPAY_KEY_ID: "rzp_test_SrxdaOpLR7GjSl"
+      RAZORPAY_KEY_SECRET: "obNk5WKAQyy0d15skLL47JFo"
+      SMTP_HOST: "smtp.gmail.com"
+      SMTP_PORT: "587"
+      SMTP_USER: "jayashriinfotechpvtltd@gmail.com"
+      SMTP_PASS: "jvneokayolwhysrp"
+      SMTP_FROM: "Kumbh Capsule Booking <jayashriinfotechpvtltd@gmail.com>"
+      ADMIN_EMAIL: "admin@kumbhcapsule.com"
+      ADMIN_PASSWORD: "Admin@123"
+      RATE_LIMIT_RPS: "10"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: unless-stopped
+
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: kumbh_capsule
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: root
+    ports:
+      - "5434:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./migrations/001_init.sql:/docker-entrypoint-initdb.d/init.sql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+volumes:
+  pgdata:

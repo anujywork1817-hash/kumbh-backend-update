@@ -1,0 +1,58 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0"/>
+  <title>Booking Confirmed</title>
+  <style>
+    body { font-family: Arial, sans-serif; background: #f4f4f4; margin: 0; padding: 0; }
+    .container { max-width: 600px; margin: 30px auto; background: #fff; border-radius: 8px; overflow: hidden; box-shadow: 0 2px 8px rgba(0,0,0,0.1); }
+    .header { background: #c47d2a; padding: 30px; text-align: center; color: #fff; }
+    .header h1 { margin: 0; font-size: 24px; }
+    .header p { margin: 5px 0 0; opacity: 0.85; }
+    .body { padding: 30px; color: #333; }
+    .body h2 { color: #c47d2a; margin-top: 0; }
+    .detail-box { background: #fdf6ec; border-left: 4px solid #c47d2a; padding: 16px 20px; border-radius: 4px; margin: 20px 0; }
+    .detail-box table { width: 100%; border-collapse: collapse; }
+    .detail-box td { padding: 6px 0; font-size: 15px; }
+    .detail-box td:first-child { color: #888; width: 40%; }
+    .detail-box td:last-child { font-weight: bold; color: #222; }
+    .amount { font-size: 22px; color: #c47d2a; font-weight: bold; }
+    .footer { background: #f9f9f9; text-align: center; padding: 20px; font-size: 13px; color: #999; border-top: 1px solid #eee; }
+    .badge { display: inline-block; background: #e8f5e9; color: #2e7d32; padding: 4px 12px; border-radius: 20px; font-size: 13px; font-weight: bold; margin-bottom: 16px; }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <div class="header">
+      <h1>🏕️ Kumbh Capsule Tents</h1>
+      <p>Nashik Kumbh Mela — Foreign Visitor Booking</p>
+    </div>
+    <div class="body">
+      <span class="badge">✅ Booking Confirmed</span>
+      <h2>Namaste, {{.GuestName}}!</h2>
+      <p>Your capsule tent at Nashik Kumbh has been successfully booked. Please save this email — it is your booking confirmation.</p>
+
+      <div class="detail-box">
+        <table>
+          <tr><td>Booking Ref</td><td>#{{.BookingRef}}</td></tr>
+          <tr><td>Tent</td><td>{{.TentName}} ({{.TentType}})</td></tr>
+          <tr><td>Check-In</td><td>{{.CheckIn}}</td></tr>
+          <tr><td>Check-Out</td><td>{{.CheckOut}}</td></tr>
+          <tr><td>Duration</td><td>{{.Nights}} night(s)</td></tr>
+          <tr><td>Booked On</td><td>{{.BookingDate}}</td></tr>
+          <tr><td>Total Amount</td><td><span class="amount">₹{{.TotalAmount}}</span></td></tr>
+        </table>
+      </div>
+
+      <p><strong>⚠️ Payment is pending.</strong> Please complete your payment to confirm your stay. You will receive a payment confirmation email once payment is received.</p>
+      <p>If you have any questions, reply to this email or contact us at support@kumbhcapsule.com.</p>
+      <p>We look forward to welcoming you! 🙏</p>
+    </div>
+    <div class="footer">
+      Kumbh Capsule Tents · Nashik, Maharashtra, India<br/>
+      This is an automated email. Please do not reply directly.
+    </div>
+  </div>
+</body>
+</html>

@@ -1,0 +1,56 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8"/>
+  <meta name="viewport" content="width=device-width, initial-scale=1.0"/>
+  <title>Booking Cancelled</title>
+  <style>
+    body { font-family: Arial, sans-serif; background: #f4f4f4; margin: 0; padding: 0; }
+    .container { max-width: 600px; margin: 30px auto; background: #fff; border-radius: 8px; overflow: hidden; box-shadow: 0 2px 8px rgba(0,0,0,0.1); }
+    .header { background: #b71c1c; padding: 30px; text-align: center; color: #fff; }
+    .header h1 { margin: 0; font-size: 24px; }
+    .header p { margin: 5px 0 0; opacity: 0.85; }
+    .body { padding: 30px; color: #333; }
+    .body h2 { color: #b71c1c; margin-top: 0; }
+    .detail-box { background: #fdf1f1; border-left: 4px solid #b71c1c; padding: 16px 20px; border-radius: 4px; margin: 20px 0; }
+    .detail-box table { width: 100%; border-collapse: collapse; }
+    .detail-box td { padding: 6px 0; font-size: 15px; }
+    .detail-box td:first-child { color: #888; width: 40%; }
+    .detail-box td:last-child { font-weight: bold; color: #222; }
+    .footer { background: #f9f9f9; text-align: center; padding: 20px; font-size: 13px; color: #999; border-top: 1px solid #eee; }
+    .badge { display: inline-block; background: #ffebee; color: #b71c1c; padding: 4px 12px; border-radius: 20px; font-size: 13px; font-weight: bold; margin-bottom: 16px; }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <div class="header">
+      <h1>🏕️ Kumbh Capsule Tents</h1>
+      <p>Nashik Kumbh Mela — Booking Update</p>
+    </div>
+    <div class="body">
+      <span class="badge">❌ Booking Cancelled</span>
+      <h2>Dear {{.GuestName}},</h2>
+      <p>Your booking has been cancelled as requested. We're sorry to see you go.</p>
+
+      <div class="detail-box">
+        <table>
+          <tr><td>Booking Ref</td><td>#{{.BookingRef}}</td></tr>
+          <tr><td>Tent</td><td>{{.TentName}}</td></tr>
+          <tr><td>Check-In</td><td>{{.CheckIn}}</td></tr>
+          <tr><td>Check-Out</td><td>{{.CheckOut}}</td></tr>
+        </table>
+      </div>
+
+      <p>If an online payment was made, your refund is initiated automatically and you will receive the
+      money within <strong>3 to 4 working days</strong> in your original payment method. A separate email
+      with the refund amount and reference number has been sent to you.</p>
+      <p>If you cancelled by mistake or want to rebook, please visit our website or contact us at support@kumbhcapsule.com.</p>
+      <p>We hope to welcome you at a future event. 🙏</p>
+    </div>
+    <div class="footer">
+      Kumbh Capsule Tents · Nashik, Maharashtra, India<br/>
+      This is an automated notification.
+    </div>
+  </div>
+</body>
+</html>

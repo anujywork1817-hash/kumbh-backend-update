@@ -17,12 +17,17 @@ import (
 	"github.com/kumbh/capsule-booking/internal/booking"
 	"github.com/kumbh/capsule-booking/internal/config"
 	"github.com/kumbh/capsule-booking/internal/database"
+	"github.com/kumbh/capsule-booking/internal/events"
+	"github.com/kumbh/capsule-booking/internal/expenses"
 	"github.com/kumbh/capsule-booking/internal/mailer"
 	"github.com/kumbh/capsule-booking/internal/middleware"
+	"github.com/kumbh/capsule-booking/internal/news"
 	"github.com/kumbh/capsule-booking/internal/notify"
+	"github.com/kumbh/capsule-booking/internal/offers"
 	"github.com/kumbh/capsule-booking/internal/payment"
 	"github.com/kumbh/capsule-booking/internal/refund"
 	"github.com/kumbh/capsule-booking/internal/upload"
+	"github.com/kumbh/capsule-booking/internal/whatsapp"
 )
 
 // isLocalhostOrigin reports whether an Origin header points at the local
@@ -55,10 +60,22 @@ func main() {
 	refundService := refund.NewService(database.Pool, m)
 	admin.Refunds = refundService // admin cancellations refund too
 
+	// nil when WHATSAPP_PHONE_NUMBER_ID/WHATSAPP_ACCESS_TOKEN aren't set —
+	// every send call already treats a nil client as "WhatsApp disabled".
+	waClient := whatsapp.NewClient(config.App.WhatsAppPhoneNumberID, config.App.WhatsAppAccessToken)
+	if waClient == nil {
+		log.Println("WhatsApp not configured (WHATSAPP_PHONE_NUMBER_ID/WHATSAPP_ACCESS_TOKEN missing) — booking confirmations will only go by email")
+	}
+
 	bookingHandler := booking.NewHandler(database.Pool, m, refundService)
-	paymentHandler := payment.NewHandler(database.Pool, m)
+	bookingHandler.StartExpirySweeper(context.Background())
+	paymentHandler := payment.NewHandler(database.Pool, m, waClient)
 	uploadHandler := upload.NewHandler(database.Pool)
+	expensesHandler := expenses.NewHandler(database.Pool)
 	notifyHandler := notify.NewHandler(database.Pool)
+	newsHandler := news.NewHandler(database.Pool)
+	eventsHandler := events.NewHandler(database.Pool)
+	offersHandler := offers.NewHandler(database.Pool)
 	refundHandler := refund.NewHandler(refundService)
 
 	r := gin.New()
@@ -128,6 +145,18 @@ func main() {
 		tents.GET("/:id", bookingHandler.GetTent)
 	}
 
+	// ── Public exchange rates (for the app's currency preview) ────────────
+	api.GET("/exchange-rates", bookingHandler.GetExchangeRates)
+
+	// ── Public news routes ─────────────────────────────────────────────────
+	api.GET("/news", newsHandler.List)
+
+	// ── Public Kumbh Mela event-dates calendar ─────────────────────────────
+	api.GET("/events", eventsHandler.List)
+
+	// ── Public offers routes ────────────────────────────────────────────────
+	api.GET("/offers", offersHandler.List)
+
 	// ── Protected guest routes ────────────────────────────────────────────
 	guest := api.Group("")
 	guest.Use(middleware.AuthRequired())
@@ -135,6 +164,10 @@ func main() {
 	{
 		// Profile
 		guest.GET("/auth/me", auth.Me)
+
+		// Email verification
+		guest.POST("/auth/verify-email", auth.VerifyEmail)
+		guest.POST("/auth/resend-verification", auth.ResendVerification)
 
 		// Passport upload — Step 3 ✅
 		guest.POST("/passport/upload", uploadHandler.UploadPassport)
@@ -157,6 +190,11 @@ func main() {
 		guest.GET("/refunds/my", refundHandler.MyRefunds)
 		guest.GET("/refunds/:id", refundHandler.GetRefund)
 
+		// Wishlist
+		guest.GET("/wishlist", bookingHandler.ListWishlist)
+		guest.POST("/wishlist/:tent_id", bookingHandler.AddWishlist)
+		guest.DELETE("/wishlist/:tent_id", bookingHandler.RemoveWishlist)
+
 		// Notifications — Step 5 ✅
 		guest.POST("/notifications/token", notifyHandler.SaveToken)
 		guest.GET("/notifications", notifyHandler.GetNotifications)
@@ -169,12 +207,34 @@ func main() {
 	adminRoutes.Use(middleware.AdminOnly())
 	{
 		adminRoutes.GET("/dashboard", admin.GetDashboard)
+		adminRoutes.GET("/finance/dashboard", admin.GetFinanceDashboard)
+		adminRoutes.GET("/finance/revenue", admin.GetRevenueSummary)
+		adminRoutes.GET("/finance/revenue/reports", admin.GetRevenueReports)
+		adminRoutes.GET("/finance/payments", admin.GetPaymentTracking)
+		adminRoutes.GET("/finance/exchange-rates", admin.GetExchangeRates)
+		adminRoutes.POST("/finance/exchange-rates", admin.SetExchangeRate)
+		adminRoutes.GET("/finance/fx-report", admin.GetFXReport)
 
 		adminRoutes.GET("/tents", admin.ListTents)
 		adminRoutes.POST("/tents", admin.CreateTent)
 		adminRoutes.PUT("/tents/:id", admin.UpdateTent)
 		adminRoutes.PATCH("/tents/:id/toggle", admin.ToggleTentStatus)
 		adminRoutes.DELETE("/tents/:id", admin.DeleteTent)
+
+		adminRoutes.GET("/news", newsHandler.ListAll)
+		adminRoutes.POST("/news", newsHandler.Create)
+		adminRoutes.PUT("/news/:id", newsHandler.Update)
+		adminRoutes.DELETE("/news/:id", newsHandler.Delete)
+
+		adminRoutes.GET("/events", eventsHandler.ListAll)
+		adminRoutes.POST("/events", eventsHandler.Create)
+		adminRoutes.PUT("/events/:id", eventsHandler.Update)
+		adminRoutes.DELETE("/events/:id", eventsHandler.Delete)
+
+		adminRoutes.GET("/offers", offersHandler.ListAll)
+		adminRoutes.POST("/offers", offersHandler.Create)
+		adminRoutes.PUT("/offers/:id", offersHandler.Update)
+		adminRoutes.DELETE("/offers/:id", offersHandler.Delete)
 
 		adminRoutes.GET("/bookings", admin.ListAllBookings)
 		adminRoutes.GET("/bookings/export", admin.ExportBookingsCSV)
@@ -191,7 +251,15 @@ func main() {
 		adminRoutes.PATCH("/users/:id/passport", admin.ReviewPassport)
 
 		adminRoutes.GET("/refunds", refundHandler.ListAll)
+		adminRoutes.POST("/refunds/:id/approve", refundHandler.Approve)
+		adminRoutes.POST("/refunds/:id/reject", refundHandler.Reject)
 		adminRoutes.POST("/refunds/:id/retry", refundHandler.Retry)
+		adminRoutes.GET("/refunds/:id/events", refundHandler.GetEvents)
+
+		adminRoutes.POST("/expenses", expensesHandler.Create)
+		adminRoutes.GET("/expenses", expensesHandler.List)
+		adminRoutes.PATCH("/expenses/:id/approve", expensesHandler.Approve)
+		adminRoutes.DELETE("/expenses/:id", expensesHandler.Delete)
 	}
 
 	// ── Graceful shutdown ─────────────────────────────────────────────────
@@ -222,4 +290,3 @@ func main() {
 	srv.Shutdown(ctx)
 	log.Println("Server stopped")
 }
-	

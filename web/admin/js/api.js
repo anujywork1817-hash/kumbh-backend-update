@@ -92,6 +92,31 @@ async function request(method, path, { body, query, raw } = {}) {
   return payload;
 }
 
+/** POST a FormData body (file upload) — no Content-Type header, so the
+ * browser sets the multipart boundary itself. */
+async function requestForm(method, path, formData) {
+  const headers = {};
+  if (auth.token) headers['Authorization'] = 'Bearer ' + auth.token;
+
+  let res;
+  try {
+    res = await fetch(API_BASE + path, { method, headers, body: formData });
+  } catch {
+    throw new ApiError('Cannot reach the server. Check your connection.', 0);
+  }
+  if (res.status === 401 || res.status === 403) {
+    const payload = await res.json().catch(() => ({}));
+    const msg = payload.error || 'Your session has expired. Please sign in again.';
+    onUnauthorized(msg);
+    throw new ApiError(msg, res.status);
+  }
+  const payload = await res.json().catch(() => ({}));
+  if (!res.ok || payload.success === false) {
+    throw new ApiError(payload.error || payload.message || `Request failed (${res.status})`, res.status);
+  }
+  return payload;
+}
+
 export const api = {
   get: (path, query) => request('GET', path, { query }),
   post: (path, body) => request('POST', path, { body }),
@@ -99,6 +124,7 @@ export const api = {
   put: (path, body) => request('PUT', path, { body }),
   del: (path) => request('DELETE', path),
   getRaw: (path, query) => request('GET', path, { query, raw: true }),
+  postForm: (path, formData) => requestForm('POST', path, formData),
 };
 
 // ── Endpoint wrappers ────────────────────────────────────────────────────────
@@ -107,6 +133,21 @@ export const Admin = {
   login: (email, password) => api.post('/auth/login', { email, password }),
 
   dashboard: () => api.get('/admin/dashboard'),
+  financeDashboard: () => api.get('/admin/finance/dashboard'),
+  financeRevenue: () => api.get('/admin/finance/revenue'),
+  financeRevenueReports: (groupBy) => api.get('/admin/finance/revenue/reports', { group_by: groupBy }),
+  financePaymentTracking: (params) => api.get('/admin/finance/payments', params),
+  refundEvents: (id) => api.get(`/admin/refunds/${id}/events`),
+
+  expenses: (params) => api.get('/admin/expenses', params),
+  createExpense: (formData) => api.postForm('/admin/expenses', formData),
+  approveExpense: (id) => api.patch(`/admin/expenses/${id}/approve`),
+  deleteExpense: (id) => api.del(`/admin/expenses/${id}`),
+
+  exchangeRates: () => api.get('/admin/finance/exchange-rates'),
+  setExchangeRate: (currency, rateToInr) =>
+    api.post('/admin/finance/exchange-rates', { currency, rate_to_inr: rateToInr }),
+  fxReport: () => api.get('/admin/finance/fx-report'),
 
   bookings: (params) => api.get('/admin/bookings', params),
   booking: (id) => api.get(`/admin/bookings/${id}`),
@@ -123,9 +164,26 @@ export const Admin = {
   toggleTent: (id) => api.patch(`/admin/tents/${id}/toggle`),
   deleteTent: (id) => api.del(`/admin/tents/${id}`),
 
+  news: () => api.get('/admin/news'),
+  createNews: (body) => api.post('/admin/news', body),
+  updateNews: (id, body) => api.put(`/admin/news/${id}`, body),
+  deleteNews: (id) => api.del(`/admin/news/${id}`),
+
+  events: () => api.get('/admin/events'),
+  createEvent: (body) => api.post('/admin/events', body),
+  updateEvent: (id, body) => api.put(`/admin/events/${id}`, body),
+  deleteEvent: (id) => api.del(`/admin/events/${id}`),
+
+  offers: () => api.get('/admin/offers'),
+  createOffer: (body) => api.post('/admin/offers', body),
+  updateOffer: (id, body) => api.put(`/admin/offers/${id}`, body),
+  deleteOffer: (id) => api.del(`/admin/offers/${id}`),
+
   guests: (params) => api.get('/admin/users', params),
   reviewPassport: (id, action, note) => api.patch(`/admin/users/${id}/passport`, { action, note }),
 
   refunds: (params) => api.get('/admin/refunds', params),
+  approveRefund: (id) => api.post(`/admin/refunds/${id}/approve`),
+  rejectRefund: (id, reason) => api.post(`/admin/refunds/${id}/reject`, { reason }),
   retryRefund: (id) => api.post(`/admin/refunds/${id}/retry`),
 };

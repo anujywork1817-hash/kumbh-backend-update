@@ -1,5 +1,5 @@
 -- ============================================================
--- Nashik Kumbh Capsule Tent Booking — Database Migration
+-- Nashik One Tent Booking — Database Migration
 -- Run: psql -U postgres -d kumbh_capsule -f 001_init.sql
 -- ============================================================
 

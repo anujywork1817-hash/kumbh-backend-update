@@ -75,7 +75,14 @@ func (h *Handler) Preview(c *gin.Context) {
 
 	quote, pay, err := h.svc.QuoteBooking(ctx, bookingID, checkIn)
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"success": false, "error": "Failed to compute refund"})
+		// Log the underlying cause. A bare "Failed to compute refund" hides the
+		// most common failure by far: the binary was deployed without running
+		// the refund migrations, so payments.refunded_amount does not exist.
+		fmt.Printf("refund preview failed for booking %s: %v\n", bookingID, err)
+		c.JSON(http.StatusInternalServerError, gin.H{
+			"success": false,
+			"error":   "Failed to compute refund: " + err.Error(),
+		})
 		return
 	}
 
@@ -126,6 +133,17 @@ func (h *Handler) GetRefund(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{"success": true, "data": rec})
 }
 
+// GetEvents returns a refund's Requested/Approved/Processed audit trail.
+// GET /admin/refunds/:id/events
+func (h *Handler) GetEvents(c *gin.Context) {
+	events, err := h.svc.GetEvents(c.Request.Context(), c.Param("id"))
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"success": false, "error": "Failed to load refund events"})
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"success": true, "data": events})
+}
+
 // GetBookingRefund returns the refund attached to a booking, if any.
 // GET /bookings/:id/refund
 func (h *Handler) GetBookingRefund(c *gin.Context) {
@@ -156,17 +174,81 @@ func (h *Handler) ListAll(c *gin.Context) {
 	}
 
 	var totalRefunded float64
-	var pendingCount int
+	var awaitingApprovalCount int // pending, never submitted — needs an admin decision
+	var settlingCount int         // pending, submitted, waiting on the bank
 	h.svc.db.QueryRow(c.Request.Context(), `
         SELECT COALESCE(SUM(amount) FILTER (WHERE status = 'processed'), 0),
-               COUNT(*) FILTER (WHERE status = 'pending')
+               COUNT(*) FILTER (WHERE status = 'pending' AND COALESCE(razorpay_refund_id, '') = ''),
+               COUNT(*) FILTER (WHERE status = 'pending' AND COALESCE(razorpay_refund_id, '') <> '')
         FROM refunds
-    `).Scan(&totalRefunded, &pendingCount)
+    `).Scan(&totalRefunded, &awaitingApprovalCount, &settlingCount)
 
 	c.JSON(http.StatusOK, gin.H{"success": true, "data": list, "summary": gin.H{
-		"total_refunded": totalRefunded,
-		"pending_count":  pendingCount,
+		"total_refunded":          totalRefunded,
+		"awaiting_approval_count": awaitingApprovalCount,
+		"pending_count":           settlingCount,
 	}})
+}
+
+// Approve sends an as-yet-unsubmitted refund request to Razorpay for the
+// first time. POST /admin/refunds/:id/approve
+func (h *Handler) Approve(c *gin.Context) {
+	ctx := c.Request.Context()
+	refundID := c.Param("id")
+
+	rec, err := h.svc.GetByID(ctx, refundID, "")
+	if err != nil {
+		c.JSON(http.StatusNotFound, gin.H{"success": false, "error": "Refund not found"})
+		return
+	}
+	if rec.Status != "pending" || rec.RazorpayRefundID != "" {
+		c.JSON(http.StatusBadRequest, gin.H{"success": false, "error": "This refund is not awaiting approval"})
+		return
+	}
+
+	out := h.svc.Submit(ctx, refundID)
+	if out.Status == "failed" {
+		c.JSON(http.StatusBadGateway, gin.H{"success": false, "error": out.FailureReason, "data": out})
+		return
+	}
+
+	var userID string
+	if err := h.svc.db.QueryRow(ctx, `SELECT user_id FROM refunds WHERE id=$1`, refundID).Scan(&userID); err == nil {
+		go h.svc.NotifyInitiated(context.Background(), userID, out)
+	}
+
+	c.JSON(http.StatusOK, gin.H{"success": true, "message": "Refund approved and submitted to Razorpay", "data": out})
+}
+
+// Reject declines a refund request that has not yet been sent to the
+// gateway. POST /admin/refunds/:id/reject
+func (h *Handler) Reject(c *gin.Context) {
+	ctx := c.Request.Context()
+	refundID := c.Param("id")
+
+	var req struct {
+		Reason string `json:"reason"`
+	}
+	_ = c.ShouldBindJSON(&req) // body is optional
+
+	var userID string
+	h.svc.db.QueryRow(ctx, `SELECT user_id FROM refunds WHERE id=$1`, refundID).Scan(&userID)
+
+	rec, err := h.svc.Reject(ctx, refundID, req.Reason)
+	if err != nil {
+		if errors.Is(err, ErrNotAwaitingApproval) {
+			c.JSON(http.StatusBadRequest, gin.H{"success": false, "error": "This refund is not awaiting approval"})
+			return
+		}
+		c.JSON(http.StatusNotFound, gin.H{"success": false, "error": "Refund not found"})
+		return
+	}
+
+	if userID != "" {
+		go h.svc.NotifyRejected(context.Background(), userID, rec)
+	}
+
+	c.JSON(http.StatusOK, gin.H{"success": true, "message": "Refund request declined", "data": rec})
 }
 
 // Retry re-submits a failed refund to the gateway. POST /admin/refunds/:id/retry
@@ -179,12 +261,16 @@ func (h *Handler) Retry(c *gin.Context) {
 		c.JSON(http.StatusNotFound, gin.H{"success": false, "error": "Refund not found"})
 		return
 	}
-	if rec.Status == "processed" {
-		c.JSON(http.StatusBadRequest, gin.H{"success": false, "error": "Refund is already processed"})
+	// A refund that was never submitted goes through Approve instead — Retry
+	// is specifically for one that reached the gateway and came back failed.
+	// A refund an admin explicitly declined (Reject) also lands on 'failed'
+	// but must not be silently resubmitted here.
+	if rec.Status != "failed" {
+		c.JSON(http.StatusBadRequest, gin.H{"success": false, "error": "Only a failed refund can be retried"})
 		return
 	}
-	if rec.RazorpayRefundID != "" {
-		c.JSON(http.StatusBadRequest, gin.H{"success": false, "error": "Refund is already with the gateway"})
+	if IsAdminDeclined(rec.FailureReason) {
+		c.JSON(http.StatusBadRequest, gin.H{"success": false, "error": "This refund request was declined by an admin, not failed by the gateway"})
 		return
 	}
 

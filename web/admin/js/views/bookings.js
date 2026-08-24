@@ -205,6 +205,8 @@ async function renderDetail(id, bodyEl, close, view) {
   const tent = b.tent || {};
   const payment = b.payment || {};
   const refund = b.refund;
+  const otherGuests = b.additional_guests || [];
+  const acct = b.accounting || {};
 
   bodyEl.innerHTML = `
     <div style="display:flex;align-items:center;gap:10px;margin-bottom:16px;flex-wrap:wrap">
@@ -240,6 +242,23 @@ async function renderDetail(id, bodyEl, close, view) {
       <div class="section-sep"></div>
       <div class="dl-item"><span>Special request</span>
         <strong style="font-weight:400">${esc(b.special_request)}</strong></div>` : ''}
+
+    ${otherGuests.length ? `
+      <div class="section-sep"></div>
+      <h4 class="card-title">Other Guests</h4>
+      <div class="dl">
+        ${otherGuests.map((g) => item(g.name, g.phone)).join('')}
+      </div>` : ''}
+
+    <div class="section-sep"></div>
+    <h4 class="card-title">Accounting Details</h4>
+    <div class="dl">
+      ${item('Booking Value', money2(acct.booking_value))}
+      ${item('Paid', money2(acct.paid))}
+      ${item('Outstanding', money2(acct.outstanding))}
+      ${item('Refund', money2(acct.refund))}
+      ${item('Gateway Charges', money2(acct.gateway_charges))}
+    </div>
 
     <div class="section-sep"></div>
     <h4 class="card-title">Payment</h4>

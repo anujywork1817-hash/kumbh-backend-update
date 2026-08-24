@@ -1,15 +1,11 @@
 package auth
 
 import (
-	"bytes"
 	"context"
 	"crypto/rand"
-	"crypto/sha1"
 	"encoding/hex"
-	"encoding/json"
 	"fmt"
-	"io"  
-	"mime/multipart"
+	"io"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -40,79 +36,84 @@ func randomToken() (string, error) {
 	return hex.EncodeToString(b), nil
 }
 
-func sha1Hex(s string) string {
-	h := sha1.New()
-	h.Write([]byte(s))
-	return hex.EncodeToString(h.Sum(nil))
+// randomCode generates a 6-digit numeric verification code — short enough to
+// type on a phone keyboard, unlike the hex tokens used for password reset
+// links (which are clicked, not typed).
+func randomCode() (string, error) {
+	b := make([]byte, 4)
+	if _, err := rand.Read(b); err != nil {
+		return "", err
+	}
+	n := uint32(b[0])<<24 | uint32(b[1])<<16 | uint32(b[2])<<8 | uint32(b[3])
+	return fmt.Sprintf("%06d", n%1000000), nil
 }
 
-// ── Cloudinary upload ─────────────────────────────────────────────────────
-
-func uploadToCloudinary(fileBytes []byte, filename string) (string, error) {
-	cloudName := os.Getenv("CLOUDINARY_CLOUD_NAME")
-	apiKey    := os.Getenv("CLOUDINARY_API_KEY")
-	apiSecret := os.Getenv("CLOUDINARY_API_SECRET")
-
-	if cloudName == "" || apiKey == "" || apiSecret == "" {
-		return "", fmt.Errorf("cloudinary credentials not configured")
-	}
-
-	uploadURL := fmt.Sprintf("https://api.cloudinary.com/v1_1/%s/image/upload", cloudName)
-	timestamp  := fmt.Sprintf("%d", time.Now().Unix())
-
-	// Signature: SHA1 of "folder=kumbh_profiles&timestamp=<ts><secret>"
-	sigStr := fmt.Sprintf("folder=kumbh_profiles&timestamp=%s%s", timestamp, apiSecret)
-	sig    := sha1Hex(sigStr)
-
-	var buf bytes.Buffer
-	w := multipart.NewWriter(&buf)
-
-	fw, err := w.CreateFormFile("file", filename)
+// sendVerificationEmail generates a fresh code, stores it, and emails it in
+// the background. Failures are logged and swallowed — same pattern as every
+// other email send in this codebase — so a flaky SMTP provider never blocks
+// registration.
+func sendVerificationEmail(userID, name, email string) {
+	code, err := randomCode()
 	if err != nil {
-		return "", err
+		return
 	}
-	if _, err := fw.Write(fileBytes); err != nil {
-		return "", err
-	}
-
-	_ = w.WriteField("folder",    "kumbh_profiles")
-	_ = w.WriteField("api_key",   apiKey)
-	_ = w.WriteField("timestamp", timestamp)
-	_ = w.WriteField("signature", sig)
-	w.Close()
-
-	req, err := http.NewRequest("POST", uploadURL, &buf)
+	_, err = db().Exec(context.Background(), `
+		INSERT INTO email_verification_codes (id, user_id, code, expires_at)
+		VALUES ($1, $2, $3, $4)
+	`, uuid.New(), userID, code, time.Now().Add(15*time.Minute))
 	if err != nil {
+		fmt.Printf("Failed to store verification code for %s: %v\n", email, err)
+		return
+	}
+	if Mail == nil {
+		return
+	}
+	go func() {
+		if err := Mail.SendEmailVerification(email, mailer.EmailVerificationData{
+			GuestName: name,
+			Code:      code,
+		}); err != nil {
+			fmt.Printf("Verification email failed for %s: %v\n", email, err)
+		}
+	}()
+}
+
+// ── Profile image upload ────────────────────────────────────────────────
+//
+// Stored on local disk under uploads/profiles, same pattern as passport
+// uploads — served back via the API's own /uploads static route, so it
+// works without any external image-host account (previously Cloudinary,
+// which silently no-opped whenever CLOUDINARY_* env vars weren't set).
+
+func saveProfileImageLocally(fileBytes []byte, filename string) (string, error) {
+	uploadDir := "uploads/profiles"
+	if err := os.MkdirAll(uploadDir, 0755); err != nil {
 		return "", err
 	}
-	req.Header.Set("Content-Type", w.FormDataContentType())
 
-	client := &http.Client{Timeout: 30 * time.Second}
-	resp, err := client.Do(req)
-	if err != nil {
+	savePath := filepath.Join(uploadDir, filename)
+	if err := os.WriteFile(savePath, fileBytes, 0644); err != nil {
 		return "", err
 	}
-	defer resp.Body.Close()
 
-	body, _ := io.ReadAll(resp.Body)
+	return fmt.Sprintf("/uploads/profiles/%s", filename), nil
+}
 
-	var result struct {
-		SecureURL string `json:"secure_url"`
-		Error     *struct {
-			Message string `json:"message"`
-		} `json:"error"`
+// deleteProfileImageFile removes a previously stored profile image so replaced
+// and removed pictures don't accumulate on disk. Only paths we generated are
+// touched, and only the base name is used, so a tampered database value cannot
+// point the delete outside uploads/profiles. Failure is ignored: an orphaned
+// file is not worth failing the guest's profile update over.
+func deleteProfileImageFile(url string) {
+	const prefix = "/uploads/profiles/"
+	if !strings.HasPrefix(url, prefix) {
+		return
 	}
-	if err := json.Unmarshal(body, &result); err != nil {
-		return "", fmt.Errorf("cloudinary parse error: %s", string(body))
+	name := filepath.Base(strings.TrimPrefix(url, prefix))
+	if name == "." || name == ".." || name == "/" {
+		return
 	}
-	if result.Error != nil {
-		return "", fmt.Errorf("cloudinary error: %s", result.Error.Message)
-	}
-	if result.SecureURL == "" {
-		return "", fmt.Errorf("cloudinary returned empty URL: %s", string(body))
-	}
-
-	return result.SecureURL, nil
+	os.Remove(filepath.Join("uploads/profiles", name))
 }
 
 // ── Request structs ───────────────────────────────────────────────────────
@@ -124,6 +125,10 @@ type ForgotPasswordRequest struct {
 type ResetPasswordRequest struct {
 	Token    string `json:"token"    binding:"required"`
 	Password string `json:"password" binding:"required,min=6"`
+}
+
+type VerifyEmailRequest struct {
+	Code string `json:"code" binding:"required,len=6"`
 }
 
 // ── Handlers ──────────────────────────────────────────────────────────────
@@ -163,6 +168,8 @@ func Register(c *gin.Context) {
 		return
 	}
 
+	sendVerificationEmail(user.ID, user.Name, user.Email)
+
 	c.JSON(http.StatusCreated, gin.H{
 		"success": true,
 		"message": "Registration successful",
@@ -170,10 +177,11 @@ func Register(c *gin.Context) {
 			"access_token":  access,
 			"refresh_token": refresh,
 			"user": gin.H{
-				"id":    user.ID,
-				"name":  user.Name,
-				"email": user.Email,
-				"role":  user.Role,
+				"id":             user.ID,
+				"name":           user.Name,
+				"email":          user.Email,
+				"role":           user.Role,
+				"email_verified": false,
 			},
 		},
 	})
@@ -187,10 +195,11 @@ func Login(c *gin.Context) {
 	}
 
 	var passwordHash string
+	var emailVerified bool
 	user := &models.User{}
 	err := db().QueryRow(context.Background(),
-		`SELECT id, name, email, role, password_hash FROM users WHERE email = $1`, req.Email,
-	).Scan(&user.ID, &user.Name, &user.Email, &user.Role, &passwordHash)
+		`SELECT id, name, email, role, password_hash, email_verified FROM users WHERE email = $1`, req.Email,
+	).Scan(&user.ID, &user.Name, &user.Email, &user.Role, &passwordHash, &emailVerified)
 	if err != nil {
 		c.JSON(http.StatusUnauthorized, gin.H{"success": false, "error": "invalid email or password"})
 		return
@@ -213,10 +222,11 @@ func Login(c *gin.Context) {
 			"access_token":  access,
 			"refresh_token": refresh,
 			"user": gin.H{
-				"id":    user.ID,
-				"name":  user.Name,
-				"email": user.Email,
-				"role":  user.Role,
+				"id":             user.ID,
+				"name":           user.Name,
+				"email":          user.Email,
+				"role":           user.Role,
+				"email_verified": emailVerified,
 			},
 		},
 	})
@@ -261,18 +271,19 @@ func Me(c *gin.Context) {
 
 	var passportURL, profileImageURL *string
 	var passportStatus *string
+	var emailVerified bool
 	user := &models.User{}
 	err := db().QueryRow(context.Background(), `
 		SELECT id, name, email, role,
 		       COALESCE(phone,''), COALESCE(nationality,''), COALESCE(country,''),
 		       COALESCE(passport_no,''),
-		       passport_url, passport_status, profile_image_url
+		       passport_url, passport_status, profile_image_url, email_verified
 		FROM users WHERE id = $1
 	`, userID).Scan(
 		&user.ID, &user.Name, &user.Email, &user.Role,
 		&user.Phone, &user.Nationality, &user.Country,
 		&user.PassportNo,
-		&passportURL, &passportStatus, &profileImageURL,
+		&passportURL, &passportStatus, &profileImageURL, &emailVerified,
 	)
 	if err != nil {
 		c.JSON(http.StatusNotFound, gin.H{"success": false, "error": "User not found"})
@@ -293,6 +304,7 @@ func Me(c *gin.Context) {
 			"passport_url":      passportURL,
 			"passport_status":   passportStatus,
 			"profile_image_url": profileImageURL,
+			"email_verified":    emailVerified,
 		},
 	})
 }
@@ -304,24 +316,27 @@ func UpdateProfile(c *gin.Context) {
 	// Try multipart first (with image), fall back to JSON (text only)
 	if err := c.Request.ParseMultipartForm(5 << 20); err != nil {
 		var req struct {
-			Name  string `json:"name"`
-			Phone string `json:"phone"`
+			Name               string `json:"name"`
+			Phone              string `json:"phone"`
+			RemoveProfileImage bool   `json:"remove_profile_image"`
 		}
 		if jsonErr := c.ShouldBindJSON(&req); jsonErr != nil {
 			c.JSON(http.StatusBadRequest, gin.H{"success": false, "error": "Invalid request"})
 			return
 		}
-		updateNamePhone(c, userID, req.Name, req.Phone, nil)
+		updateNamePhone(c, userID, req.Name, req.Phone, nil, req.RemoveProfileImage)
 		return
 	}
 
-	name  := strings.TrimSpace(c.PostForm("name"))
+	name := strings.TrimSpace(c.PostForm("name"))
 	phone := strings.TrimSpace(c.PostForm("phone"))
 
 	if name == "" {
 		c.JSON(http.StatusBadRequest, gin.H{"success": false, "error": "Name is required"})
 		return
 	}
+
+	removeImage := c.PostForm("remove_profile_image") == "true"
 
 	var profileImageURL *string
 	file, header, err := c.Request.FormFile("profile_image")
@@ -346,28 +361,49 @@ func UpdateProfile(c *gin.Context) {
 		}
 
 		filename := fmt.Sprintf("%s_%s%s", userID, uuid.New().String(), ext)
-		url, uploadErr := uploadToCloudinary(fileBytes, filename)
-		if uploadErr != nil {
-			fmt.Printf("Cloudinary upload error: %v\n", uploadErr)
-			// Continue without image — don't fail the whole request
-		} else {
-			profileImageURL = &url
+		url, saveErr := saveProfileImageLocally(fileBytes, filename)
+		if saveErr != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"success": false, "error": "Failed to save profile image"})
+			return
 		}
+		profileImageURL = &url
 	}
 
-	updateNamePhone(c, userID, name, phone, profileImageURL)
+	updateNamePhone(c, userID, name, phone, profileImageURL, removeImage)
 }
 
 // updateNamePhone does the DB update and returns the updated user JSON.
-func updateNamePhone(c *gin.Context, userID, name, phone string, profileImageURL *string) {
+//
+// The image has three cases, not two: a new URL replaces it, removeImage
+// clears it, and neither leaves whatever is already stored alone (so a plain
+// name/phone edit never wipes the picture). A new upload wins over a
+// simultaneous remove flag.
+func updateNamePhone(c *gin.Context, userID, name, phone string, profileImageURL *string, removeImage bool) {
+	// Whatever we stop pointing at should not linger on disk.
+	if profileImageURL != nil || removeImage {
+		var old *string
+		db().QueryRow(context.Background(),
+			`SELECT profile_image_url FROM users WHERE id = $1`, userID).Scan(&old)
+		if old != nil {
+			defer deleteProfileImageFile(*old)
+		}
+	}
+
 	var err error
-	if profileImageURL != nil {
+	switch {
+	case profileImageURL != nil:
 		_, err = db().Exec(context.Background(), `
 			UPDATE users
 			SET name = $1, phone = $2, profile_image_url = $3, updated_at = NOW()
 			WHERE id = $4
 		`, name, phone, *profileImageURL, userID)
-	} else {
+	case removeImage:
+		_, err = db().Exec(context.Background(), `
+			UPDATE users
+			SET name = $1, phone = $2, profile_image_url = NULL, updated_at = NOW()
+			WHERE id = $3
+		`, name, phone, userID)
+	default:
 		_, err = db().Exec(context.Background(), `
 			UPDATE users
 			SET name = $1, phone = $2, updated_at = NOW()
@@ -416,7 +452,10 @@ func updateNamePhone(c *gin.Context, userID, name, phone string, profileImageURL
 	})
 }
 
-// ForgotPassword — generates reset token and sends email
+// ForgotPassword — generates a 6-digit reset code and emails it. A clickable
+// link doesn't work here: the app has no web page for it to land on (that's
+// what previously showed "site can't be reached" on a phone) — so this
+// mirrors the email-verification code flow instead.
 func ForgotPassword(c *gin.Context) {
 	var req ForgotPasswordRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
@@ -430,25 +469,19 @@ func ForgotPassword(c *gin.Context) {
 	).Scan(&userID, &name)
 
 	if err == nil {
-		token, err := randomToken()
+		code, err := randomCode()
 		if err == nil {
 			expiresAt := time.Now().Add(1 * time.Hour)
 			db().Exec(context.Background(), `
 				INSERT INTO password_reset_tokens (id, user_id, token, expires_at)
 				VALUES ($1, $2, $3, $4)
-			`, uuid.New(), userID, token, expiresAt)
-
-			appURL := os.Getenv("APP_URL")
-			if appURL == "" {
-				appURL = "http://localhost:8082"
-			}
-			resetURL := fmt.Sprintf("%s/reset-password?token=%s", appURL, token)
+			`, uuid.New(), userID, code, expiresAt)
 
 			if Mail != nil {
 				go func() {
 					if err := Mail.SendPasswordReset(req.Email, mailer.PasswordResetEmailData{
 						GuestName: name,
-						ResetURL:  resetURL,
+						Code:      code,
 					}); err != nil {
 						fmt.Printf("Password reset email failed for %s: %v\n", req.Email, err)
 					}
@@ -459,7 +492,7 @@ func ForgotPassword(c *gin.Context) {
 
 	c.JSON(http.StatusOK, gin.H{
 		"success": true,
-		"message": "If that email is registered, you will receive a reset link shortly.",
+		"message": "If that email is registered, you will receive a reset code shortly.",
 	})
 }
 
@@ -475,20 +508,25 @@ func ResetPassword(c *gin.Context) {
 	var expiresAt time.Time
 	var used bool
 
+	// Codes are short (6 digits) and no longer globally unique — a stray
+	// collision across two different users' codes is possible over the
+	// table's lifetime, so pick the most recently issued match rather than
+	// an arbitrary row.
 	err := db().QueryRow(context.Background(), `
 		SELECT id, user_id, expires_at, used
 		FROM password_reset_tokens WHERE token = $1
+		ORDER BY created_at DESC LIMIT 1
 	`, req.Token).Scan(&tokenID, &userID, &expiresAt, &used)
 	if err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"success": false, "error": "Invalid or expired reset token"})
+		c.JSON(http.StatusBadRequest, gin.H{"success": false, "error": "Invalid or expired reset code"})
 		return
 	}
 	if used {
-		c.JSON(http.StatusBadRequest, gin.H{"success": false, "error": "Reset token already used"})
+		c.JSON(http.StatusBadRequest, gin.H{"success": false, "error": "Reset code already used"})
 		return
 	}
 	if time.Now().After(expiresAt) {
-		c.JSON(http.StatusBadRequest, gin.H{"success": false, "error": "Reset token has expired"})
+		c.JSON(http.StatusBadRequest, gin.H{"success": false, "error": "Reset code has expired"})
 		return
 	}
 
@@ -509,5 +547,87 @@ func ResetPassword(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{
 		"success": true,
 		"message": "Password updated successfully. Please log in with your new password.",
+	})
+}
+
+// VerifyEmail — POST /api/v1/auth/verify-email (authenticated)
+func VerifyEmail(c *gin.Context) {
+	userID := c.GetString("user_id")
+
+	var req VerifyEmailRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"success": false, "error": err.Error()})
+		return
+	}
+
+	var codeID string
+	var expiresAt time.Time
+	var used bool
+	err := db().QueryRow(context.Background(), `
+		SELECT id, expires_at, used FROM email_verification_codes
+		WHERE user_id = $1 AND code = $2
+		ORDER BY created_at DESC LIMIT 1
+	`, userID, req.Code).Scan(&codeID, &expiresAt, &used)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"success": false, "error": "Invalid verification code"})
+		return
+	}
+	if used {
+		c.JSON(http.StatusBadRequest, gin.H{"success": false, "error": "Code already used"})
+		return
+	}
+	if time.Now().After(expiresAt) {
+		c.JSON(http.StatusBadRequest, gin.H{"success": false, "error": "Code has expired, request a new one"})
+		return
+	}
+
+	db().Exec(context.Background(),
+		`UPDATE email_verification_codes SET used = TRUE WHERE id = $1`, codeID)
+	db().Exec(context.Background(),
+		`UPDATE users SET email_verified = TRUE, updated_at = NOW() WHERE id = $1`, userID)
+
+	c.JSON(http.StatusOK, gin.H{
+		"success": true,
+		"message": "Email verified successfully.",
+	})
+}
+
+// ResendVerification — POST /api/v1/auth/resend-verification (authenticated)
+func ResendVerification(c *gin.Context) {
+	userID := c.GetString("user_id")
+
+	var name, email string
+	var verified bool
+	err := db().QueryRow(context.Background(),
+		`SELECT name, email, email_verified FROM users WHERE id = $1`, userID,
+	).Scan(&name, &email, &verified)
+	if err != nil {
+		c.JSON(http.StatusNotFound, gin.H{"success": false, "error": "User not found"})
+		return
+	}
+	if verified {
+		c.JSON(http.StatusBadRequest, gin.H{"success": false, "error": "Email is already verified"})
+		return
+	}
+
+	// Throttle to one send per 60s so a stuck "resend" button can't hammer SMTP.
+	var lastSent time.Time
+	err = db().QueryRow(context.Background(), `
+		SELECT created_at FROM email_verification_codes
+		WHERE user_id = $1 ORDER BY created_at DESC LIMIT 1
+	`, userID).Scan(&lastSent)
+	if err == nil && time.Since(lastSent) < 60*time.Second {
+		c.JSON(http.StatusTooManyRequests, gin.H{
+			"success": false,
+			"error":   "Please wait a minute before requesting another code",
+		})
+		return
+	}
+
+	sendVerificationEmail(userID, name, email)
+
+	c.JSON(http.StatusOK, gin.H{
+		"success": true,
+		"message": "Verification code sent.",
 	})
 }

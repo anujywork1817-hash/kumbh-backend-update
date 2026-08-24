@@ -1,0 +1,76 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8"/>
+  <meta name="viewport" content="width=device-width, initial-scale=1.0"/>
+  <title>Refund Initiated</title>
+  <style>
+    body { font-family: Arial, sans-serif; background: #f4f4f4; margin: 0; padding: 0; }
+    .container { max-width: 600px; margin: 30px auto; background: #fff; border-radius: 8px; overflow: hidden; box-shadow: 0 2px 8px rgba(0,0,0,0.1); }
+    .header { background: #4A1000; padding: 30px; text-align: center; color: #F5E6C8; }
+    .header h1 { margin: 0; font-size: 24px; }
+    .header p { margin: 5px 0 0; opacity: 0.85; }
+    .body { padding: 30px; color: #333; }
+    .body h2 { color: #4A1000; margin-top: 0; }
+    .amount-box { background: #e8f5e9; border: 1px solid #2E7D32; padding: 20px; border-radius: 6px; margin: 20px 0; text-align: center; }
+    .amount-box .label { color: #666; font-size: 13px; text-transform: uppercase; letter-spacing: 0.5px; }
+    .amount-box .amount { color: #2E7D32; font-size: 32px; font-weight: bold; margin: 6px 0; }
+    .eta { background: #fff8e1; border-left: 4px solid #D4891A; padding: 16px 20px; border-radius: 4px; margin: 20px 0; }
+    .eta strong { color: #4A1000; }
+    .detail-box { background: #faf6f0; border-left: 4px solid #D4891A; padding: 16px 20px; border-radius: 4px; margin: 20px 0; }
+    .detail-box table { width: 100%; border-collapse: collapse; }
+    .detail-box td { padding: 6px 0; font-size: 15px; }
+    .detail-box td:first-child { color: #888; width: 50%; }
+    .detail-box td:last-child { font-weight: bold; color: #222; text-align: right; }
+    .footer { background: #f9f9f9; text-align: center; padding: 20px; font-size: 13px; color: #999; border-top: 1px solid #eee; }
+    .badge { display: inline-block; background: #e8f5e9; color: #2E7D32; padding: 4px 12px; border-radius: 20px; font-size: 13px; font-weight: bold; margin-bottom: 16px; }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <div class="header">
+      <h1>🏕️ Kumbh Capsule Tents</h1>
+      <p>Nashik Kumbh Mela — Refund Update</p>
+    </div>
+    <div class="body">
+      <span class="badge">💸 Refund Initiated</span>
+      <h2>Dear {{.GuestName}},</h2>
+      <p>Your booking has been cancelled and we have initiated the refund for your online payment.</p>
+
+      <div class="amount-box">
+        <div class="label">Refund Amount</div>
+        <div class="amount">₹{{printf "%.2f" .RefundAmount}}</div>
+        <div class="label">to your original payment method</div>
+      </div>
+
+      <div class="eta">
+        You will receive the money within
+        <strong>{{.ExpectedDaysMin}} to {{.ExpectedDaysMax}} working days</strong>{{if .ExpectedDate}},
+        by <strong>{{.ExpectedDate}}</strong>{{end}}.
+        The exact credit time depends on your bank or card issuer.
+      </div>
+
+      <div class="detail-box">
+        <table>
+          <tr><td>Booking Ref</td><td>#{{.BookingRef}}</td></tr>
+          {{if .TentName}}<tr><td>Tent</td><td>{{.TentName}}</td></tr>{{end}}
+          <tr><td>Amount Paid</td><td>₹{{printf "%.2f" .AmountPaid}}</td></tr>
+          {{if .HasCancellationFee}}<tr><td>Cancellation Charge</td><td>− ₹{{printf "%.2f" .CancellationFee}}</td></tr>{{end}}
+          <tr><td>Refund Amount</td><td>₹{{printf "%.2f" .RefundAmount}}</td></tr>
+          <tr><td>Refund Reference</td><td>{{.RefundID}}</td></tr>
+          <tr><td>Initiated On</td><td>{{.InitiatedOn}}</td></tr>
+          {{if .PolicyLabel}}<tr><td>Policy Applied</td><td>{{.PolicyLabel}}</td></tr>{{end}}
+        </table>
+      </div>
+
+      <p>You can track the status of this refund any time under <strong>My Bookings</strong> in the app.</p>
+      <p>Questions about your refund? Write to us at support@kumbhcapsule.com quoting your refund reference.</p>
+      <p>We hope to welcome you at a future event. 🙏</p>
+    </div>
+    <div class="footer">
+      Kumbh Capsule Tents · Nashik, Maharashtra, India<br/>
+      This is an automated notification.
+    </div>
+  </div>
+</body>
+</html>

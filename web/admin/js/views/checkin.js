@@ -79,6 +79,7 @@ async function doLookup(token, view) {
   const guest = b.guest || {};
   const tent = b.tent || {};
   const warnings = b.warnings || [];
+  const otherGuests = b.additional_guests || [];
 
   box.innerHTML = `
     <div class="card" style="margin:0;border-color:${b.can_checkin ? 'var(--green)' : 'var(--amber)'}">
@@ -87,11 +88,30 @@ async function doLookup(token, view) {
         ${statusBadge(b.status)}
         ${b.checked_in_at ? '<span class="badge badge-blue">CHECKED IN</span>' : ''}
       </div>
+      <!-- Tent number/location first and largest: the one thing staff need
+           at a glance to route the guest, not buried among eight equal-weight
+           fields below. -->
+      <div style="display:flex;align-items:center;gap:14px;padding:14px 16px;
+                   margin-bottom:14px;background:var(--gold-soft);
+                   border:1px solid rgba(212,137,26,0.35);border-radius:10px">
+        <div style="font-size:26px;font-weight:800;color:var(--maroon);line-height:1">
+          ${esc(tent.number) || '—'}
+        </div>
+        <div style="flex:1;min-width:0">
+          <div style="font-size:11px;color:var(--muted);text-transform:uppercase;
+                       letter-spacing:0.5px">Tent Location</div>
+          <div style="font-size:14px;font-weight:600;color:var(--text)">
+            ${esc(tent.location) || 'Not set'}
+          </div>
+        </div>
+        <div style="text-align:right">
+          <div style="font-size:11px;color:var(--muted);text-transform:uppercase;
+                       letter-spacing:0.5px">Guest</div>
+          <div style="font-size:14px;font-weight:700;color:var(--text)">${esc(guest.name)}</div>
+        </div>
+      </div>
       <div class="dl">
-        <div class="dl-item"><span>Guest</span><strong>${esc(guest.name)}</strong></div>
         <div class="dl-item"><span>Email</span><strong>${esc(guest.email)}</strong></div>
-        <div class="dl-item"><span>Tent</span><strong>${esc(tent.number)}</strong></div>
-        <div class="dl-item"><span>Location</span><strong>${esc(tent.location)}</strong></div>
         <div class="dl-item"><span>Stay</span>
           <strong>${esc(fmtDate(b.check_in))} → ${esc(fmtDate(b.check_out))}</strong></div>
         <div class="dl-item"><span>Guests</span><strong>${esc(b.guests)}</strong></div>
@@ -100,6 +120,16 @@ async function doLookup(token, view) {
         <div class="dl-item"><span>Checked in at</span>
           <strong>${esc(fmtDateTime(b.checked_in_at))}</strong></div>
       </div>
+      ${otherGuests.length
+        ? `<div class="dl" style="margin-top:6px">
+             <div class="dl-item" style="grid-column:1/-1">
+               <span>Other guests</span>
+               <strong>${otherGuests
+                 .map((g) => `${esc(g.name)} (${esc(g.phone)})`)
+                 .join(', ')}</strong>
+             </div>
+           </div>`
+        : ''}
       ${warnings.length
         ? `<ul class="warn-list">${warnings.map((w) => `<li>⚠ ${esc(w)}</li>`).join('')}</ul>`
         : ''}
@@ -192,13 +222,17 @@ async function loadArrivals(view) {
               <td>${esc(g.name)}<span class="sub">${esc(g.email)}</span></td>
               <td>${esc(t.number)}</td>
               <td class="num">${esc(b.guests)}</td>
-              <td>${b.checked_in_at
-                ? '<span class="badge badge-blue">CHECKED IN</span>'
-                : '<span class="badge badge-amber">EXPECTED</span>'}</td>
+              <td>${b.checked_out_at
+                ? '<span class="badge badge-blue">CHECKED OUT</span>'
+                : b.checked_in_at
+                  ? '<span class="badge badge-blue">CHECKED IN</span>'
+                  : '<span class="badge badge-amber">EXPECTED</span>'}</td>
               <td class="row-actions">
-                ${b.checked_in_at
+                ${b.checked_out_at
                   ? ''
-                  : `<button class="btn btn-success btn-sm" data-in="${esc(b.id)}">Check in</button>`}
+                  : b.checked_in_at
+                    ? `<button class="btn btn-primary btn-sm" data-out="${esc(b.id)}">Check out</button>`
+                    : `<button class="btn btn-success btn-sm" data-in="${esc(b.id)}">Check in</button>`}
               </td>
             </tr>`;
           })
@@ -215,6 +249,20 @@ async function loadArrivals(view) {
         loadArrivals(view);
       } catch (err) {
         toastErr(err.message || 'Check-in failed');
+        btn.disabled = false;
+      }
+    };
+  });
+
+  box.querySelectorAll('[data-out]').forEach((btn) => {
+    btn.onclick = async () => {
+      btn.disabled = true;
+      try {
+        await Admin.checkOut(btn.dataset.out);
+        toastOk('Guest checked out');
+        loadArrivals(view);
+      } catch (err) {
+        toastErr(err.message || 'Check-out failed');
         btn.disabled = false;
       }
     };

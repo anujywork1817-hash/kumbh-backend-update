@@ -59,30 +59,35 @@ func (m *Mailer) Send(to, subject, tmplName string, data interface{}) error {
 
 // SendBookingConfirmation sends email after a booking is created
 func (m *Mailer) SendBookingConfirmation(to string, data BookingEmailData) error {
-	return m.Send(to, "Your Booking is Confirmed - Kumbh Capsule Tent", "booking_confirmation.html", data)
+	return m.Send(to, "Your Booking is Confirmed - One Tent", "booking_confirmation.html", data)
 }
 
 // SendPaymentSuccess sends email after payment is verified
 func (m *Mailer) SendPaymentSuccess(to string, data PaymentEmailData) error {
-	return m.Send(to, "Payment Received - Kumbh Capsule Tent", "payment_success.html", data)
+	return m.Send(to, "Payment Received - One Tent", "payment_success.html", data)
 }
 
 // SendCancellation sends email when a booking is cancelled
 func (m *Mailer) SendCancellation(to string, data CancellationEmailData) error {
-	return m.Send(to, "Booking Cancelled - Kumbh Capsule Tent", "cancellation.html", data)
+	return m.Send(to, "Booking Cancelled - One Tent", "cancellation.html", data)
 }
 
 // SendRefundInitiated tells the guest their money is on its way back
 func (m *Mailer) SendRefundInitiated(to string, data RefundEmailData) error {
-	return m.Send(to, "Refund Initiated - Kumbh Capsule Tent", "refund_initiated.html", data)
+	return m.Send(to, "Refund Initiated - One Tent", "refund_initiated.html", data)
 }
 
 // SendRefundCompleted confirms the refund has been credited
 func (m *Mailer) SendRefundCompleted(to string, data RefundEmailData) error {
-	return m.Send(to, "Refund Completed - Kumbh Capsule Tent", "refund_completed.html", data)
+	return m.Send(to, "Refund Completed - One Tent", "refund_completed.html", data)
 }
 
 // SendPasswordReset sends password reset link email
 func (m *Mailer) SendPasswordReset(to string, data PasswordResetEmailData) error {
-	return m.Send(to, "Reset Your Password - Kumbh Capsule Tent", "password_reset.html", data)
+	return m.Send(to, "Reset Your Password - One Tent", "password_reset.html", data)
+}
+
+// SendEmailVerification sends the signup verification code
+func (m *Mailer) SendEmailVerification(to string, data EmailVerificationData) error {
+	return m.Send(to, "Verify Your Email - One Tent", "email_verification.html", data)
 }

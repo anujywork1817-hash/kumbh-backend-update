@@ -67,6 +67,8 @@ export function statusBadge(status) {
     none: 'badge-grey',
     active: 'badge-green',
     inactive: 'badge-grey',
+    published: 'badge-green',
+    draft: 'badge-amber',
   };
   const cls = map[s] || 'badge-grey';
   const label = s.replace(/_/g, ' ').toUpperCase();

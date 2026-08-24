@@ -25,7 +25,7 @@
 <body>
   <div class="container">
     <div class="header">
-      <h1>🏕️ Kumbh Capsule Tents</h1>
+      <h1>🏕️ One Tent</h1>
       <p>Nashik Kumbh Mela — Foreign Visitor Booking</p>
     </div>
     <div class="body">
@@ -41,6 +41,14 @@
           <tr><td>Check-Out</td><td>{{.CheckOut}}</td></tr>
           <tr><td>Duration</td><td>{{.Nights}} night(s)</td></tr>
           <tr><td>Booked On</td><td>{{.BookingDate}}</td></tr>
+        </table>
+      </div>
+
+      <div class="detail-box">
+        <table>
+          <tr><td>Room Charge</td><td>₹{{.BaseAmount}}</td></tr>
+          <tr><td>CGST ({{.GSTRate}}%)</td><td>₹{{.CGSTAmount}}</td></tr>
+          <tr><td>SGST ({{.GSTRate}}%)</td><td>₹{{.SGSTAmount}}</td></tr>
           <tr><td>Total Amount</td><td><span class="amount">₹{{.TotalAmount}}</span></td></tr>
         </table>
       </div>
@@ -50,7 +58,7 @@
       <p>We look forward to welcoming you! 🙏</p>
     </div>
     <div class="footer">
-      Kumbh Capsule Tents · Nashik, Maharashtra, India<br/>
+      One Tent · Nashik, Maharashtra, India<br/>
       This is an automated email. Please do not reply directly.
     </div>
   </div>

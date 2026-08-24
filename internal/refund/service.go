@@ -10,6 +10,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/kumbh/capsule-booking/internal/mailer"
 	"github.com/kumbh/capsule-booking/internal/notify"
@@ -18,6 +19,46 @@ import (
 
 // ErrAlreadyRefunded is returned when a live refund already exists for a booking.
 var ErrAlreadyRefunded = errors.New("a refund has already been initiated for this booking")
+
+// dbExec is satisfied by both *pgxpool.Pool and pgx.Tx, so logRefundEvent can
+// log inside CreatePending's transaction (not yet committed) as well as
+// outside one (Submit, Reject, MarkFromWebhook).
+type dbExec interface {
+	Exec(ctx context.Context, sql string, args ...interface{}) (pgconn.CommandTag, error)
+}
+
+// logRefundEvent records one step of the Requested -> Approved -> Processed
+// (or -> Rejected / Failed) workflow. Logging failures are printed, not
+// returned — an audit-trail write must never fail the refund action itself.
+func logRefundEvent(ctx context.Context, db dbExec, refundID, event string, amount float64, transactionID, reason string) {
+	if _, err := db.Exec(ctx, `
+        INSERT INTO refund_events (id, refund_id, event, amount, transaction_id, reason, created_at)
+        VALUES ($1, $2, $3, $4, $5, $6, NOW())
+    `, uuid.New(), refundID, event, amount, transactionID, reason); err != nil {
+		fmt.Printf("Failed to log refund event %q for %s: %v\n", event, refundID, err)
+	}
+}
+
+// adminDeclinedPrefix marks a 'failed' refund as admin-rejected rather than
+// gateway-rejected — both reuse the same status since the schema only has
+// pending/processed/failed, so this string is the actual distinguishing
+// signal, not just user-facing wording. See IsAdminDeclined.
+const adminDeclinedPrefix = "Declined by admin"
+
+// IsAdminDeclined reports whether a failed refund was rejected by an admin
+// (via Reject) rather than rejected by the payment gateway. Retry uses this
+// to refuse resubmitting something an admin explicitly said no to.
+func IsAdminDeclined(failureReason string) bool {
+	return strings.HasPrefix(failureReason, adminDeclinedPrefix)
+}
+
+// declineReasonFor strips the internal adminDeclinedPrefix marker back out
+// for guest-facing text, so messages don't read "declined: Declined by
+// admin: <reason>". Returns "" when there's no admin-supplied detail to show.
+func declineReasonFor(failureReason string) string {
+	rest := strings.TrimPrefix(failureReason, adminDeclinedPrefix)
+	return strings.TrimSpace(strings.TrimPrefix(rest, ":"))
+}
 
 // Service owns the refund lifecycle: quoting, recording, calling Razorpay, and
 // keeping payment/refund rows in step.
@@ -141,6 +182,7 @@ func (s *Service) CreatePending(ctx context.Context, tx pgx.Tx, userID, bookingI
 		}
 		return "", err
 	}
+	logRefundEvent(ctx, tx, id, "requested", q.RefundAmount, "", reason)
 	return id, nil
 }
 
@@ -184,6 +226,8 @@ func (s *Service) Submit(ctx context.Context, refundID string) Record {
             UPDATE refunds SET status='failed', failure_reason=$1, updated_at=NOW()
             WHERE id=$2`, msg, rec.ID)
 		fmt.Printf("Refund failed for booking %s: %v\n", rec.BookingID, err)
+		logRefundEvent(ctx, s.db, rec.ID, "approved", rec.Amount, "", "Admin approved")
+		logRefundEvent(ctx, s.db, rec.ID, "failed", rec.Amount, "", msg)
 		rec.Status = "failed"
 		rec.FailureReason = msg
 		rec.Message = "We could not reach the payment gateway. Our team has been notified and will " +
@@ -205,6 +249,11 @@ func (s *Service) Submit(ctx context.Context, refundID string) Record {
         WHERE id=$4
     `, gatewayRefundID, gatewayStatus, processedAt, rec.ID); err != nil {
 		fmt.Printf("Refund %s accepted by gateway but DB update failed: %v\n", gatewayRefundID, err)
+	}
+
+	logRefundEvent(ctx, s.db, rec.ID, "approved", rec.Amount, gatewayRefundID, "Admin approved")
+	if gatewayStatus == "processed" {
+		logRefundEvent(ctx, s.db, rec.ID, "processed", rec.Amount, gatewayRefundID, "Confirmed by Razorpay")
 	}
 
 	s.applyToPayment(ctx, rec.RazorpayPaymentID, rec.Amount)
@@ -286,6 +335,40 @@ func (s *Service) GetByID(ctx context.Context, refundID, userID string) (Record,
 	return scanRefund(s.db.QueryRow(ctx, sql, args...))
 }
 
+// RefundEvent is one entry in a refund's Requested -> Approved -> Processed
+// (or -> Rejected / Failed) audit trail.
+type RefundEvent struct {
+	Event         string  `json:"event"`
+	Amount        float64 `json:"amount"`
+	TransactionID string  `json:"transaction_id,omitempty"`
+	Reason        string  `json:"reason,omitempty"`
+	CreatedAt     string  `json:"created_at"`
+}
+
+// GetEvents returns a refund's full audit trail, oldest first.
+func (s *Service) GetEvents(ctx context.Context, refundID string) ([]RefundEvent, error) {
+	rows, err := s.db.Query(ctx, `
+        SELECT event, amount, COALESCE(transaction_id,''), COALESCE(reason,''), created_at
+        FROM refund_events WHERE refund_id = $1 ORDER BY created_at ASC
+    `, refundID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	events := []RefundEvent{}
+	for rows.Next() {
+		var e RefundEvent
+		var createdAt time.Time
+		if err := rows.Scan(&e.Event, &e.Amount, &e.TransactionID, &e.Reason, &createdAt); err != nil {
+			continue
+		}
+		e.CreatedAt = createdAt.Format(time.RFC3339)
+		events = append(events, e)
+	}
+	return events, nil
+}
+
 // GetByBookingID loads the live refund attached to a booking, if any.
 func (s *Service) GetByBookingID(ctx context.Context, bookingID, userID string) (Record, error) {
 	sql := selectRefund + ` WHERE r.booking_id = $1`
@@ -358,9 +441,65 @@ func (s *Service) MarkFromWebhook(ctx context.Context, gatewayRefundID, status, 
 	}
 
 	if status == "processed" {
+		var refundID string
+		var amount float64
+		if err := s.db.QueryRow(ctx,
+			`SELECT id, amount FROM refunds WHERE razorpay_refund_id = $1`, gatewayRefundID,
+		).Scan(&refundID, &amount); err == nil {
+			logRefundEvent(ctx, s.db, refundID, "processed", amount, gatewayRefundID, "Confirmed by Razorpay webhook")
+		}
 		go s.notifyProcessed(context.Background(), gatewayRefundID)
 	}
 	return nil
+}
+
+// ErrNotAwaitingApproval means a refund isn't in the state Approve/Reject
+// require: pending and never yet sent to the gateway. It covers refunds that
+// are already processed, already failed, or already submitted (mid-flight).
+var ErrNotAwaitingApproval = errors.New("refund is not awaiting approval")
+
+// Reject declines a refund request that has not yet been sent to Razorpay.
+// It reuses the 'failed' status (the schema has only pending/processed/failed)
+// with a marked failure_reason — see adminDeclinedPrefix / IsAdminDeclined
+// for how that's told apart from a genuine gateway failure.
+func (s *Service) Reject(ctx context.Context, refundID, reason string) (Record, error) {
+	rec, err := s.GetByID(ctx, refundID, "")
+	if err != nil {
+		return Record{}, err
+	}
+	if rec.Status != "pending" || rec.RazorpayRefundID != "" {
+		return Record{}, ErrNotAwaitingApproval
+	}
+	// The prefix is a marker, not just wording: it's how IsAdminDeclined and
+	// the Retry handler tell "admin said no" apart from "gateway rejected it",
+	// both of which land on status='failed' with no gateway id.
+	if reason == "" {
+		reason = adminDeclinedPrefix
+	} else {
+		reason = adminDeclinedPrefix + ": " + reason
+	}
+
+	if _, err := s.db.Exec(ctx, `
+        UPDATE refunds SET status='failed', failure_reason=$1, updated_at=NOW() WHERE id=$2
+    `, reason, refundID); err != nil {
+		return Record{}, err
+	}
+
+	logRefundEvent(ctx, s.db, refundID, "rejected", rec.Amount, "", reason)
+
+	return s.GetByID(ctx, refundID, "")
+}
+
+// NotifyRejected saves an in-app notification that a refund request was
+// declined. In-app only, matching NotifyPendingApproval — no email template
+// exists for this path.
+func (s *Service) NotifyRejected(ctx context.Context, userID string, rec Record) {
+	detail := declineReasonFor(rec.FailureReason)
+	body := fmt.Sprintf("Your refund request for booking %s was declined.", rec.BookingRef)
+	if detail != "" {
+		body = fmt.Sprintf("Your refund request for booking %s was declined: %s", rec.BookingRef, detail)
+	}
+	notify.SendToUser(s.db, userID, "Refund Request Declined", body, "refund")
 }
 
 // ─── Guest messaging ──────────────────────────────────────────────────────────
@@ -370,14 +509,41 @@ func refundMessage(r Record) string {
 	case "processed":
 		return fmt.Sprintf("₹%.2f has been refunded to your original payment method.", r.Amount)
 	case "failed":
+		if IsAdminDeclined(r.FailureReason) {
+			if detail := declineReasonFor(r.FailureReason); detail != "" {
+				return "Your refund request was declined: " + detail
+			}
+			return "Your refund request was declined. Please contact support for details."
+		}
 		return "Your refund could not be processed automatically. Our support team is on it and " +
 			"will complete it manually."
 	default:
+		// A pending row with no gateway id yet has never been submitted — it's
+		// sitting in the admin queue, not "on its way" like a submitted one.
+		if r.RazorpayRefundID == "" {
+			return fmt.Sprintf(
+				"Your refund request of ₹%.2f has been received and is awaiting admin approval.",
+				r.Amount,
+			)
+		}
 		return fmt.Sprintf(
 			"₹%.2f is on its way back to your original payment method. You will receive the money within %d to %d working days.",
 			r.Amount, r.ExpectedDaysMin, r.ExpectedDaysMax,
 		)
 	}
+}
+
+// NotifyPendingApproval saves an in-app notification that a refund request
+// was received and is waiting on an admin. In-app only — no email, so the
+// "refund initiated" email genuinely means initiated, sent once an admin
+// approves and Submit actually reaches the gateway.
+func (s *Service) NotifyPendingApproval(ctx context.Context, userID string, rec Record) {
+	notify.SendToUser(s.db, userID,
+		"Refund Request Received",
+		fmt.Sprintf("Your refund request of ₹%.2f for booking %s has been received and is awaiting admin approval.",
+			rec.Amount, rec.BookingRef),
+		"refund",
+	)
 }
 
 // NotifyInitiated saves an in-app notification and emails the guest that the

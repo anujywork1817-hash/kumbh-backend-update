@@ -3,6 +3,7 @@ package admin
 import (
 	"context"
 	"encoding/csv"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"strconv"
@@ -13,7 +14,15 @@ import (
 	"github.com/kumbh/capsule-booking/internal/database"
 	"github.com/kumbh/capsule-booking/internal/models"
 	"github.com/kumbh/capsule-booking/internal/notify"
+	"github.com/kumbh/capsule-booking/internal/refund"
 )
+
+// additionalGuest mirrors booking.AdditionalGuest — duplicated rather than
+// imported, same pattern as the rest of this codebase's per-package DTOs.
+type additionalGuest struct {
+	Name  string `json:"name"`
+	Phone string `json:"phone"`
+}
 
 // ─── Booking detail ───────────────────────────────────────────────────────────
 
@@ -24,16 +33,17 @@ func GetBookingDetail(c *gin.Context) {
 	id := c.Param("id")
 
 	var (
-		bookingRef, status, specialRequest, adminNotes, qrToken string
-		userID, tentID                                          string
-		guestName, guestEmail, guestPhone                       string
-		nationality, country, passportStatus                    string
-		passportURL                                             *string
-		tentNumber, tentType, tentLocation                      string
-		checkIn, checkOut, createdAt                            time.Time
-		cancelledAt, checkedInAt, checkedOutAt                  *time.Time
-		nights, guests                                          int
-		totalAmount                                             float64
+		bookingRef, status, specialRequest, adminNotes, qrToken  string
+		userID, tentID                                           string
+		guestName, guestEmail, guestPhone                        string
+		nationality, country, passportStatus                     string
+		passportURL                                              *string
+		tentNumber, tentType, tentLocation                       string
+		checkIn, checkOut, createdAt                             time.Time
+		cancelledAt, checkedInAt, checkedOutAt                   *time.Time
+		nights, guests                                           int
+		baseAmount, cgstAmount, sgstAmount, gstRate, totalAmount float64
+		additionalGuestsRaw                                      []byte
 	)
 
 	err := database.Pool.QueryRow(ctx, `
@@ -41,7 +51,8 @@ func GetBookingDetail(c *gin.Context) {
 		       COALESCE(b.qr_token,''), b.user_id, b.tent_id,
 		       b.check_in_date, b.check_out_date, b.created_at,
 		       b.cancelled_at, b.checked_in_at, b.checked_out_at,
-		       b.nights, b.guests, b.total_amount,
+		       b.nights, b.guests, b.base_amount, b.cgst_amount, b.sgst_amount, b.gst_rate,
+		       b.total_amount, b.additional_guests,
 		       u.name, u.email, u.phone, u.nationality, u.country,
 		       COALESCE(u.passport_status,'none'), u.passport_url,
 		       t.tent_number, t.type, t.location
@@ -51,7 +62,7 @@ func GetBookingDetail(c *gin.Context) {
 		WHERE b.id = $1
 	`, id).Scan(&bookingRef, &status, &specialRequest, &adminNotes, &qrToken, &userID, &tentID,
 		&checkIn, &checkOut, &createdAt, &cancelledAt, &checkedInAt, &checkedOutAt,
-		&nights, &guests, &totalAmount,
+		&nights, &guests, &baseAmount, &cgstAmount, &sgstAmount, &gstRate, &totalAmount, &additionalGuestsRaw,
 		&guestName, &guestEmail, &guestPhone, &nationality, &country,
 		&passportStatus, &passportURL,
 		&tentNumber, &tentType, &tentLocation)
@@ -85,6 +96,27 @@ func GetBookingDetail(c *gin.Context) {
 		}
 	}
 
+	var additionalGuests []additionalGuest
+	_ = json.Unmarshal(additionalGuestsRaw, &additionalGuests)
+
+	// Accounting Details breakdown (Phase 1 of the finance module) — Paid is
+	// whatever was ever successfully charged (a later refund is reported
+	// separately, not netted out here); Outstanding is only nonzero while
+	// the booking has never been paid at all. Gateway Charges is a Phase 4
+	// placeholder — no gateway-settlement fee is captured yet.
+	paidAmount := 0.0
+	if payStatus == "success" || payStatus == "refunded" || payStatus == "partially_refunded" {
+		paidAmount = payAmount
+	}
+	outstanding := 0.0
+	if status == "pending" {
+		outstanding = totalAmount - paidAmount
+	}
+	refundedAmount := 0.0
+	if rec, ok := refundData.(refund.Record); ok && rec.Status == "processed" {
+		refundedAmount = rec.Amount
+	}
+
 	c.JSON(http.StatusOK, models.APIResponse{Success: true, Data: gin.H{
 		"id": id, "booking_ref": bookingRef, "status": status,
 		"check_in": checkIn, "check_out": checkOut, "nights": nights,
@@ -97,9 +129,21 @@ func GetBookingDetail(c *gin.Context) {
 			"nationality": nationality, "country": country,
 			"passport_status": passportStatus, "passport_url": passportURL,
 		},
-		"tent":    gin.H{"id": tentID, "number": tentNumber, "type": tentType, "location": tentLocation},
-		"payment": payment,
-		"refund":  refundData,
+		"tent":              gin.H{"id": tentID, "number": tentNumber, "type": tentType, "location": tentLocation},
+		"additional_guests": additionalGuests,
+		"payment":           payment,
+		"refund":            refundData,
+		"accounting": gin.H{
+			"base_amount":     baseAmount,
+			"cgst_amount":     cgstAmount,
+			"sgst_amount":     sgstAmount,
+			"gst_rate":        gstRate,
+			"booking_value":   totalAmount,
+			"paid":            paidAmount,
+			"outstanding":     outstanding,
+			"refund":          refundedAmount,
+			"gateway_charges": 0,
+		},
 	}})
 }
 
@@ -145,10 +189,11 @@ func LookupByToken(c *gin.Context) {
 		checkIn, checkOut                             time.Time
 		checkedInAt, checkedOutAt                     *time.Time
 		guests                                        int
+		additionalGuestsRaw                           []byte
 	)
 	err := database.Pool.QueryRow(context.Background(), `
 		SELECT b.id, b.booking_ref, b.status, b.check_in_date, b.check_out_date, b.guests,
-		       b.checked_in_at, b.checked_out_at,
+		       b.checked_in_at, b.checked_out_at, b.additional_guests,
 		       u.name, u.email, COALESCE(u.passport_status,'none'),
 		       t.tent_number, t.location
 		FROM bookings b
@@ -156,12 +201,14 @@ func LookupByToken(c *gin.Context) {
 		JOIN tents t ON t.id = b.tent_id
 		WHERE b.qr_token = $1
 	`, token).Scan(&id, &bookingRef, &status, &checkIn, &checkOut, &guests,
-		&checkedInAt, &checkedOutAt, &guestName, &guestEmail, &passportStatus,
+		&checkedInAt, &checkedOutAt, &additionalGuestsRaw, &guestName, &guestEmail, &passportStatus,
 		&tentNumber, &tentLocation)
 	if err != nil {
 		c.JSON(http.StatusNotFound, models.APIResponse{Error: "No booking matches this QR code"})
 		return
 	}
+	var additionalGuests []additionalGuest
+	_ = json.Unmarshal(additionalGuestsRaw, &additionalGuests)
 
 	today := time.Now().Truncate(24 * time.Hour)
 	warnings := []string{}
@@ -185,10 +232,11 @@ func LookupByToken(c *gin.Context) {
 		"id": id, "booking_ref": bookingRef, "status": status,
 		"check_in": checkIn, "check_out": checkOut, "guests": guests,
 		"checked_in_at": checkedInAt, "checked_out_at": checkedOutAt,
-		"guest":       gin.H{"name": guestName, "email": guestEmail, "passport_status": passportStatus},
-		"tent":        gin.H{"number": tentNumber, "location": tentLocation},
-		"can_checkin": status == "confirmed" && checkedInAt == nil,
-		"warnings":    warnings,
+		"guest":             gin.H{"name": guestName, "email": guestEmail, "passport_status": passportStatus},
+		"tent":              gin.H{"number": tentNumber, "location": tentLocation},
+		"additional_guests": additionalGuests,
+		"can_checkin":       status == "confirmed" && checkedInAt == nil,
+		"warnings":          warnings,
 	}})
 }
 

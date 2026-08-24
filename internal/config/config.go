@@ -43,6 +43,16 @@ type Config struct {
 	AdminPassword string
 
 	RateLimitRPS int
+
+	// News — NewsAPI.org is tried first, GNews.io on failure. Keys live
+	// server-side only; the app never sees them, it just calls our /news.
+	NewsAPIKey string
+	GNewsKey   string
+
+	// WhatsApp — Meta Cloud API. Both empty means WhatsApp sending is
+	// disabled; every call site treats that as normal, not an error.
+	WhatsAppPhoneNumberID string
+	WhatsAppAccessToken   string
 }
 
 var App *Config
@@ -82,6 +92,12 @@ func Load() {
 		AdminEmail:    getEnv("ADMIN_EMAIL", "admin@kumbhcapsule.com"),
 		AdminPassword: getEnv("ADMIN_PASSWORD", "Admin@123"),
 		RateLimitRPS:  getEnvInt("RATE_LIMIT_RPS", 10),
+
+		NewsAPIKey: getEnv("NEWSAPI_KEY", ""),
+		GNewsKey:   getEnv("GNEWS_KEY", ""),
+
+		WhatsAppPhoneNumberID: getEnv("WHATSAPP_PHONE_NUMBER_ID", ""),
+		WhatsAppAccessToken:   getEnv("WHATSAPP_ACCESS_TOKEN", ""),
 	}
 }
 

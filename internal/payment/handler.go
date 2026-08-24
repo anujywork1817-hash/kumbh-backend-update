@@ -5,6 +5,7 @@ import (
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"os"
@@ -15,16 +16,43 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/kumbh/capsule-booking/internal/mailer"
 	"github.com/kumbh/capsule-booking/internal/notify"
+	"github.com/kumbh/capsule-booking/internal/whatsapp"
 	razorpay "github.com/razorpay/razorpay-go"
 )
 
-type Handler struct {
-	db     *pgxpool.Pool
-	mailer *mailer.Mailer
+// AdditionalGuest mirrors booking.AdditionalGuest. Duplicated rather than
+// imported — same pattern as mailer's *EmailData types already duplicating
+// booking fields — so this package doesn't need a dependency on booking just
+// to read a JSONB column back out.
+type AdditionalGuest struct {
+	Name  string `json:"name"`
+	Phone string `json:"phone"`
 }
 
-func NewHandler(db *pgxpool.Pool, m *mailer.Mailer) *Handler {
-	return &Handler{db: db, mailer: m}
+func toMailerGuests(gs []AdditionalGuest) []mailer.GuestInfo {
+	out := make([]mailer.GuestInfo, len(gs))
+	for i, g := range gs {
+		out[i] = mailer.GuestInfo{Name: g.Name, Phone: g.Phone}
+	}
+	return out
+}
+
+func toWhatsAppGuests(gs []AdditionalGuest) []whatsapp.GuestInfo {
+	out := make([]whatsapp.GuestInfo, len(gs))
+	for i, g := range gs {
+		out[i] = whatsapp.GuestInfo{Name: g.Name, Phone: g.Phone}
+	}
+	return out
+}
+
+type Handler struct {
+	db       *pgxpool.Pool
+	mailer   *mailer.Mailer
+	whatsapp *whatsapp.Client // nil when WhatsApp isn't configured — every send site checks for that
+}
+
+func NewHandler(db *pgxpool.Pool, m *mailer.Mailer, wa *whatsapp.Client) *Handler {
+	return &Handler{db: db, mailer: m, whatsapp: wa}
 }
 
 type VerifyPaymentRequest struct {
@@ -39,9 +67,10 @@ func (h *Handler) CreateOrder(c *gin.Context) {
 
 	var totalAmount float64
 	var status string
+	var groupID *string
 	err := h.db.QueryRow(context.Background(), `
-        SELECT total_amount, status FROM bookings WHERE id = $1 AND user_id = $2
-    `, bookingID, userID).Scan(&totalAmount, &status)
+        SELECT total_amount, status, group_id::text FROM bookings WHERE id = $1 AND user_id = $2
+    `, bookingID, userID).Scan(&totalAmount, &status, &groupID)
 	if err != nil {
 		c.JSON(http.StatusNotFound, gin.H{"success": false, "error": "Booking not found"})
 		return
@@ -53,6 +82,19 @@ func (h *Handler) CreateOrder(c *gin.Context) {
 	if status == "cancelled" {
 		c.JSON(http.StatusBadRequest, gin.H{"success": false, "error": "Cannot pay for cancelled booking"})
 		return
+	}
+
+	// A multi-room booking (see migration 018) is several booking rows
+	// sharing group_id — the guest pays for all of them as one Razorpay
+	// order, keyed off this one (primary) booking row.
+	if groupID != nil {
+		if err := h.db.QueryRow(context.Background(), `
+            SELECT COALESCE(SUM(total_amount), 0) FROM bookings
+            WHERE group_id = $1 AND user_id = $2
+        `, *groupID, userID).Scan(&totalAmount); err != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"success": false, "error": "Failed to total the group booking"})
+			return
+		}
 	}
 
 	client := razorpay.NewClient(
@@ -119,12 +161,70 @@ func (h *Handler) VerifyPayment(c *gin.Context) {
 		return
 	}
 
-	_, err = h.db.Exec(context.Background(), `
-        UPDATE bookings SET status = 'confirmed', updated_at = NOW() WHERE id = $1
-    `, bookingID)
+	// A multi-room booking (migration 018) is several rows sharing group_id —
+	// confirm every room in the group together, not just this payment's own
+	// (primary) booking row.
+	var groupID *string
+	h.db.QueryRow(context.Background(), `SELECT group_id::text FROM bookings WHERE id = $1`, bookingID).Scan(&groupID)
+
+	if groupID != nil {
+		_, err = h.db.Exec(context.Background(), `
+            UPDATE bookings SET status = 'confirmed', updated_at = NOW() WHERE group_id = $1
+        `, *groupID)
+	} else {
+		_, err = h.db.Exec(context.Background(), `
+            UPDATE bookings SET status = 'confirmed', updated_at = NOW() WHERE id = $1
+        `, bookingID)
+	}
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"success": false, "error": "Failed to confirm booking"})
 		return
+	}
+
+	// All booking IDs this payment covers — just the one, unless it's a
+	// group, in which case every room confirmed above needs its own
+	// confirmation email/WhatsApp (each has its own QR check-in code).
+	bookingIDs := []uuid.UUID{bookingID}
+	if groupID != nil {
+		bookingIDs = bookingIDs[:0]
+		rows, err := h.db.Query(context.Background(), `SELECT id FROM bookings WHERE group_id = $1`, *groupID)
+		if err == nil {
+			for rows.Next() {
+				var id uuid.UUID
+				if rows.Scan(&id) == nil {
+					bookingIDs = append(bookingIDs, id)
+				}
+			}
+			rows.Close()
+		}
+		if len(bookingIDs) == 0 {
+			bookingIDs = []uuid.UUID{bookingID}
+		}
+	}
+
+	// Foreign Exchange Gain/Loss (Phase 3): for a booking quoted in a foreign
+	// currency, snapshot the rate at the moment payment actually clears so
+	// it can be compared against the rate the guest was originally quoted
+	// at booking time. Informational only — the guest is always actually
+	// charged totalAmount in INR either way.
+	for _, id := range bookingIDs {
+		var displayCurrency string
+		var roomTotal float64
+		if err := h.db.QueryRow(context.Background(), `
+            SELECT display_currency, total_amount FROM bookings WHERE id = $1
+        `, id).Scan(&displayCurrency, &roomTotal); err == nil && displayCurrency != "INR" {
+			var settlementRate float64
+			if err := h.db.QueryRow(context.Background(), `
+                SELECT rate_to_inr FROM exchange_rates
+                WHERE currency = $1 ORDER BY created_at DESC LIMIT 1
+            `, displayCurrency).Scan(&settlementRate); err == nil {
+				settlementForeign := roomTotal / settlementRate
+				h.db.Exec(context.Background(), `
+                    UPDATE bookings SET settlement_exchange_rate = $1, settlement_foreign_amount = $2
+                    WHERE id = $3
+                `, settlementRate, settlementForeign, id)
+			}
+		}
 	}
 
 	h.db.Exec(context.Background(), `
@@ -140,42 +240,85 @@ func (h *Handler) VerifyPayment(c *gin.Context) {
 		"payment",
 	)
 
-	// Send payment success email in background
+	// Send payment success email + WhatsApp message in background — one per
+	// room, since each has its own QR check-in code.
 	go func() {
-		var guestName, guestEmail, tentNumber, bookingRef string
-		var checkIn, checkOut time.Time
-		var totalAmount float64
+		for _, id := range bookingIDs {
+			var guestName, guestEmail, guestPhone, tentNumber, tentType, bookingRef, qrToken string
+			var checkIn, checkOut time.Time
+			var baseAmount, cgstAmount, sgstAmount, gstRate, totalAmount float64
+			var nights, guests int
+			var additionalGuestsRaw []byte
 
-		err := h.db.QueryRow(context.Background(), `
-                        SELECT u.name, u.email, t.tent_number, bk.booking_ref,
-                               bk.check_in_date, bk.check_out_date, bk.total_amount
-                        FROM bookings bk
-                        JOIN users u ON u.id = bk.user_id
-                        JOIN tents t ON t.id = bk.tent_id
-                        WHERE bk.id = $1
-                `, bookingID).Scan(
-			&guestName, &guestEmail, &tentNumber, &bookingRef,
-			&checkIn, &checkOut, &totalAmount,
-		)
-		if err != nil || guestEmail == "" {
-			fmt.Printf("Payment email skipped: %v\n", err)
-			return
-		}
+			err := h.db.QueryRow(context.Background(), `
+                            SELECT u.name, u.email, COALESCE(u.phone, ''), t.tent_number, t.type,
+                                   bk.booking_ref, bk.check_in_date, bk.check_out_date,
+                                   bk.base_amount, bk.cgst_amount, bk.sgst_amount, bk.gst_rate, bk.total_amount,
+                                   bk.nights, bk.guests, COALESCE(bk.qr_token, ''), bk.additional_guests
+                            FROM bookings bk
+                            JOIN users u ON u.id = bk.user_id
+                            JOIN tents t ON t.id = bk.tent_id
+                            WHERE bk.id = $1
+                    `, id).Scan(
+				&guestName, &guestEmail, &guestPhone, &tentNumber, &tentType, &bookingRef,
+				&checkIn, &checkOut, &baseAmount, &cgstAmount, &sgstAmount, &gstRate, &totalAmount,
+				&nights, &guests, &qrToken, &additionalGuestsRaw,
+			)
+			if err != nil {
+				fmt.Printf("Payment confirmation lookup failed: %v\n", err)
+				continue
+			}
 
-		emailData := mailer.PaymentEmailData{
-			GuestName:   guestName,
-			BookingRef:  bookingRef,
-			TentName:    tentNumber,
-			CheckIn:     checkIn.Format("02 Jan 2006"),
-			CheckOut:    checkOut.Format("02 Jan 2006"),
-			AmountPaid:  totalAmount,
-			PaymentID:   req.RazorpayPaymentID,
-			PaymentDate: time.Now().Format("02 Jan 2006, 3:04 PM"),
-		}
-		if err := h.mailer.SendPaymentSuccess(guestEmail, emailData); err != nil {
-			fmt.Printf("Payment email failed for %s: %v\n", guestEmail, err)
-		} else {
-			fmt.Printf("Payment success email sent to %s\n", guestEmail)
+			var additionalGuests []AdditionalGuest
+			_ = json.Unmarshal(additionalGuestsRaw, &additionalGuests)
+
+			checkInStr := checkIn.Format("02 Jan 2006")
+			checkOutStr := checkOut.Format("02 Jan 2006")
+			paymentDate := time.Now().Format("02 Jan 2006, 3:04 PM")
+
+			if guestEmail != "" {
+				emailData := mailer.PaymentEmailData{
+					GuestName:        guestName,
+					BookingRef:       bookingRef,
+					TentName:         tentNumber,
+					TentType:         tentType,
+					CheckIn:          checkInStr,
+					CheckOut:         checkOutStr,
+					Nights:           nights,
+					Guests:           guests,
+					BaseAmount:       baseAmount,
+					CGSTAmount:       cgstAmount,
+					SGSTAmount:       sgstAmount,
+					GSTRate:          gstRate,
+					AmountPaid:       totalAmount,
+					PaymentID:        req.RazorpayPaymentID,
+					PaymentDate:      paymentDate,
+					QRDataURI:        mailer.QRDataURI(qrToken),
+					AdditionalGuests: toMailerGuests(additionalGuests),
+				}
+				if err := h.mailer.SendPaymentSuccess(guestEmail, emailData); err != nil {
+					fmt.Printf("Payment email failed for %s: %v\n", guestEmail, err)
+				} else {
+					fmt.Printf("Payment success email sent to %s\n", guestEmail)
+				}
+			}
+
+			if h.whatsapp != nil {
+				whatsapp.SendBookingConfirmation(h.whatsapp, whatsapp.BookingMessage{
+					Phone:            guestPhone,
+					GuestName:        guestName,
+					BookingRef:       bookingRef,
+					TentName:         tentNumber,
+					TentType:         tentType,
+					CheckIn:          checkInStr,
+					CheckOut:         checkOutStr,
+					Nights:           nights,
+					Guests:           guests,
+					AmountPaid:       totalAmount,
+					QRToken:          qrToken,
+					AdditionalGuests: toWhatsAppGuests(additionalGuests),
+				})
+			}
 		}
 	}()
 

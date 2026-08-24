@@ -3,19 +3,29 @@ import { Admin, auth, setUnauthorizedHandler, ApiError } from './api.js';
 import { toastErr, esc } from './ui.js';
 
 import dashboard from './views/dashboard.js';
+import finance from './views/finance.js';
+import expenses from './views/expenses.js';
 import bookings from './views/bookings.js';
 import checkin from './views/checkin.js';
 import tents from './views/tents.js';
 import guests from './views/guests.js';
 import refunds from './views/refunds.js';
+import news from './views/news.js';
+import events from './views/events.js';
+import offers from './views/offers.js';
 
 const ROUTES = {
   dashboard: { title: 'Dashboard', view: dashboard },
+  finance: { title: 'Finance', view: finance },
+  expenses: { title: 'Expenses', view: expenses },
   bookings: { title: 'Bookings', view: bookings },
   checkin: { title: 'Check-in Desk', view: checkin },
   tents: { title: 'Tents', view: tents },
   guests: { title: 'Guests', view: guests },
   refunds: { title: 'Refunds', view: refunds },
+  news: { title: 'News', view: news },
+  events: { title: 'Kumbh Calendar', view: events },
+  offers: { title: 'Offers', view: offers },
 };
 
 const el = {

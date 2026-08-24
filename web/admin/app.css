@@ -1,4 +1,4 @@
-/* ── Kumbh Capsule Admin Console ─────────────────────────────────────────────
+/* ── One Tent Admin Console ─────────────────────────────────────────────
    Palette matches the guest app: deep maroon, gold, cream.
    ────────────────────────────────────────────────────────────────────────── */
 :root {
@@ -98,6 +98,16 @@ input:focus, select:focus, textarea:focus {
 }
 textarea { resize: vertical; min-height: 74px; }
 .field-row { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
+.field-checkbox {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 16px;
+  font-size: 13.5px;
+  color: var(--text);
+  cursor: pointer;
+}
+.field-checkbox input { width: auto; }
 
 /* ── Buttons ───────────────────────────────────────────────────────────── */
 .btn {
@@ -261,6 +271,7 @@ textarea { resize: vertical; min-height: 74px; }
 .stat.accent-green .stat-value { color: var(--green); }
 .stat.accent-red .stat-value { color: var(--red); }
 .stat.accent-gold .stat-value { color: var(--gold); }
+.stat.accent-amber .stat-value { color: var(--amber); }
 
 /* ── Tables ────────────────────────────────────────────────────────────── */
 .table-wrap { overflow-x: auto; }
@@ -296,6 +307,19 @@ td .sub { display: block; color: var(--muted); font-size: 11.5px; margin-top: 1p
 .badge-amber { background: var(--amber-bg); color: var(--amber); }
 .badge-blue { background: var(--blue-bg); color: var(--blue); }
 .badge-grey { background: #eee; color: #666; }
+
+/* ── Tabs ───────────────────────────────────────────────────────────────── */
+.tabs {
+  display: flex; gap: 4px; border-bottom: 1px solid var(--divider);
+  margin-bottom: 18px; flex-wrap: wrap;
+}
+.tab-btn {
+  background: none; border: none; border-bottom: 2px solid transparent;
+  padding: 10px 4px; margin-right: 18px; font-size: 13.5px; font-weight: 600;
+  color: var(--muted); cursor: pointer;
+}
+.tab-btn:hover { color: var(--text); }
+.tab-btn.active { color: var(--maroon); border-bottom-color: var(--maroon); }
 
 /* ── Filters / toolbar ─────────────────────────────────────────────────── */
 .toolbar {

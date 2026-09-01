@@ -179,6 +179,18 @@ export const Admin = {
   updateOffer: (id, body) => api.put(`/admin/offers/${id}`, body),
   deleteOffer: (id) => api.del(`/admin/offers/${id}`),
 
+  coupons: () => api.get('/admin/coupons'),
+  createCoupon: (body) => api.post('/admin/coupons', body),
+  toggleCoupon: (id) => api.patch(`/admin/coupons/${id}/toggle`),
+  deleteCoupon: (id) => api.del(`/admin/coupons/${id}`),
+
+  auditLog: (params) => api.get('/admin/audit-log', params),
+
+  sendBroadcast: (body) => api.post('/admin/notifications/broadcast', body),
+
+  settings: () => api.get('/admin/settings'),
+  updateSettings: (body) => api.put('/admin/settings', body),
+
   guests: (params) => api.get('/admin/users', params),
   reviewPassport: (id, action, note) => api.patch(`/admin/users/${id}/passport`, { action, note }),
 

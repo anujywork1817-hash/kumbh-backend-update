@@ -13,9 +13,11 @@ import (
 	"github.com/gin-contrib/cors"
 	"github.com/gin-gonic/gin"
 	"github.com/kumbh/capsule-booking/internal/admin"
+	"github.com/kumbh/capsule-booking/internal/audit"
 	"github.com/kumbh/capsule-booking/internal/auth"
 	"github.com/kumbh/capsule-booking/internal/booking"
 	"github.com/kumbh/capsule-booking/internal/config"
+	"github.com/kumbh/capsule-booking/internal/coupons"
 	"github.com/kumbh/capsule-booking/internal/database"
 	"github.com/kumbh/capsule-booking/internal/events"
 	"github.com/kumbh/capsule-booking/internal/expenses"
@@ -26,6 +28,9 @@ import (
 	"github.com/kumbh/capsule-booking/internal/offers"
 	"github.com/kumbh/capsule-booking/internal/payment"
 	"github.com/kumbh/capsule-booking/internal/refund"
+	"github.com/kumbh/capsule-booking/internal/review"
+	"github.com/kumbh/capsule-booking/internal/settings"
+	"github.com/kumbh/capsule-booking/internal/support"
 	"github.com/kumbh/capsule-booking/internal/upload"
 	"github.com/kumbh/capsule-booking/internal/whatsapp"
 )
@@ -75,8 +80,13 @@ func main() {
 	notifyHandler := notify.NewHandler(database.Pool)
 	newsHandler := news.NewHandler(database.Pool)
 	eventsHandler := events.NewHandler(database.Pool)
+	eventsHandler.StartReminderSweeper(context.Background())
 	offersHandler := offers.NewHandler(database.Pool)
+	couponsHandler := coupons.NewHandler(database.Pool)
+	auditHandler := audit.NewHandler(database.Pool)
+	settingsHandler := settings.NewHandler(database.Pool)
 	refundHandler := refund.NewHandler(refundService)
+	reviewHandler := review.NewHandler(database.Pool)
 
 	r := gin.New()
 	r.Use(middleware.Logger())
@@ -143,6 +153,7 @@ func main() {
 		tents.GET("", bookingHandler.ListTents)
 		tents.GET("/availability", bookingHandler.CheckAvailability)
 		tents.GET("/:id", bookingHandler.GetTent)
+		tents.GET("/:id/reviews", reviewHandler.ListForTent)
 	}
 
 	// ── Public exchange rates (for the app's currency preview) ────────────
@@ -156,6 +167,7 @@ func main() {
 
 	// ── Public offers routes ────────────────────────────────────────────────
 	api.GET("/offers", offersHandler.List)
+	api.GET("/settings", settingsHandler.Get)
 
 	// ── Protected guest routes ────────────────────────────────────────────
 	guest := api.Group("")
@@ -179,6 +191,17 @@ func main() {
 		guest.GET("/bookings/:id", bookingHandler.GetBooking)
 		guest.GET("/bookings/:id/qr", bookingHandler.GetQRCode) // Step 4 ✅
 		guest.PATCH("/bookings/:id/cancel", bookingHandler.CancelBooking)
+		guest.POST("/bookings/:id/review", reviewHandler.Create)
+		guest.GET("/bookings/:id/review", reviewHandler.GetForBooking)
+
+		// AI support chat (Groq) — authenticated so an anonymous caller
+		// can't run up the API bill.
+		guest.POST("/support/chat", support.Chat)
+
+		// Snan/event reminders
+		guest.POST("/events/:id/reminder", eventsHandler.SetReminder)
+		guest.DELETE("/events/:id/reminder", eventsHandler.RemoveReminder)
+		guest.GET("/events/:id/reminder", eventsHandler.GetReminder)
 
 		// Payments
 		guest.POST("/payments/create-order/:booking_id", paymentHandler.CreateOrder)
@@ -205,7 +228,15 @@ func main() {
 	adminRoutes := api.Group("/admin")
 	adminRoutes.Use(middleware.AuthRequired())
 	adminRoutes.Use(middleware.AdminOnly())
+	adminRoutes.Use(middleware.AuditLog(database.Pool))
 	{
+		adminRoutes.GET("/audit-log", auditHandler.List)
+
+		adminRoutes.POST("/notifications/broadcast", notifyHandler.Broadcast)
+
+		adminRoutes.GET("/settings", settingsHandler.Get)
+		adminRoutes.PUT("/settings", settingsHandler.Update)
+
 		adminRoutes.GET("/dashboard", admin.GetDashboard)
 		adminRoutes.GET("/finance/dashboard", admin.GetFinanceDashboard)
 		adminRoutes.GET("/finance/revenue", admin.GetRevenueSummary)
@@ -235,6 +266,11 @@ func main() {
 		adminRoutes.POST("/offers", offersHandler.Create)
 		adminRoutes.PUT("/offers/:id", offersHandler.Update)
 		adminRoutes.DELETE("/offers/:id", offersHandler.Delete)
+
+		adminRoutes.GET("/coupons", couponsHandler.List)
+		adminRoutes.POST("/coupons", couponsHandler.Create)
+		adminRoutes.PATCH("/coupons/:id/toggle", couponsHandler.Toggle)
+		adminRoutes.DELETE("/coupons/:id", couponsHandler.Delete)
 
 		adminRoutes.GET("/bookings", admin.ListAllBookings)
 		adminRoutes.GET("/bookings/export", admin.ExportBookingsCSV)

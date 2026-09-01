@@ -116,6 +116,34 @@ func deleteProfileImageFile(url string) {
 	os.Remove(filepath.Join("uploads/profiles", name))
 }
 
+// validatePasswordStrength enforces the same complexity rule everywhere a
+// password is set (register, reset) — the struct tags alone only checked
+// length, so "aaaaaaaa" passed. Returns an empty string when the password is
+// strong enough, otherwise a message safe to show the user.
+func validatePasswordStrength(pw string) string {
+	if len(pw) < 8 {
+		return "Password must be at least 8 characters long"
+	}
+	hasUpper := false
+	hasSpecial := false
+	for _, r := range pw {
+		switch {
+		case r >= 'A' && r <= 'Z':
+			hasUpper = true
+		case (r >= '!' && r <= '/') || (r >= ':' && r <= '@') ||
+			(r >= '[' && r <= '`') || (r >= '{' && r <= '~'):
+			hasSpecial = true
+		}
+	}
+	if !hasUpper {
+		return "Password must contain at least one uppercase letter"
+	}
+	if !hasSpecial {
+		return "Password must contain at least one special character (e.g. !@#$%)"
+	}
+	return ""
+}
+
 // ── Request structs ───────────────────────────────────────────────────────
 
 type ForgotPasswordRequest struct {
@@ -124,7 +152,7 @@ type ForgotPasswordRequest struct {
 
 type ResetPasswordRequest struct {
 	Token    string `json:"token"    binding:"required"`
-	Password string `json:"password" binding:"required,min=6"`
+	Password string `json:"password" binding:"required,min=8"`
 }
 
 type VerifyEmailRequest struct {
@@ -139,6 +167,15 @@ func Register(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"success": false, "error": err.Error()})
 		return
 	}
+	if msg := validatePasswordStrength(req.Password); msg != "" {
+		c.JSON(http.StatusBadRequest, gin.H{"success": false, "error": msg})
+		return
+	}
+	// Normalized once here so every lookup elsewhere (login, forgot-password)
+	// can match on it consistently — email is case-insensitive by convention
+	// and a mobile keyboard auto-capitalizing the first letter of whatever
+	// the guest types next time is enough to break an exact-case match.
+	req.Email = strings.ToLower(strings.TrimSpace(req.Email))
 
 	hash, err := bcrypt.GenerateFromPassword([]byte(req.Password), bcrypt.DefaultCost)
 	if err != nil {
@@ -197,8 +234,11 @@ func Login(c *gin.Context) {
 	var passwordHash string
 	var emailVerified bool
 	user := &models.User{}
+	// LOWER() on both sides rather than just normalizing req.Email — a row
+	// created before this normalization existed may still have mixed-case
+	// email stored, and this way it still matches regardless.
 	err := db().QueryRow(context.Background(),
-		`SELECT id, name, email, role, password_hash, email_verified FROM users WHERE email = $1`, req.Email,
+		`SELECT id, name, email, role, password_hash, email_verified FROM users WHERE LOWER(email) = LOWER($1)`, req.Email,
 	).Scan(&user.ID, &user.Name, &user.Email, &user.Role, &passwordHash, &emailVerified)
 	if err != nil {
 		c.JSON(http.StatusUnauthorized, gin.H{"success": false, "error": "invalid email or password"})
@@ -465,7 +505,7 @@ func ForgotPassword(c *gin.Context) {
 
 	var userID, name string
 	err := db().QueryRow(context.Background(),
-		`SELECT id, name FROM users WHERE email = $1`, req.Email,
+		`SELECT id, name FROM users WHERE LOWER(email) = LOWER($1)`, req.Email,
 	).Scan(&userID, &name)
 
 	if err == nil {
@@ -501,6 +541,10 @@ func ResetPassword(c *gin.Context) {
 	var req ResetPasswordRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"success": false, "error": err.Error()})
+		return
+	}
+	if msg := validatePasswordStrength(req.Password); msg != "" {
+		c.JSON(http.StatusBadRequest, gin.H{"success": false, "error": msg})
 		return
 	}
 

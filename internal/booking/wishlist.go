@@ -6,6 +6,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/jackc/pgx/v5/pgtype"
+	"github.com/kumbh/capsule-booking/internal/notify"
 )
 
 // Wishlist lives in the booking package so it can reuse Tent and
@@ -64,13 +65,21 @@ func (h *Handler) AddWishlist(c *gin.Context) {
 		return
 	}
 
-	if _, err := h.db.Exec(context.Background(), `
+	tag, err := h.db.Exec(context.Background(), `
 		INSERT INTO wishlists (user_id, tent_id)
 		VALUES ($1, $2)
 		ON CONFLICT (user_id, tent_id) DO NOTHING
-	`, userID, tentID); err != nil {
+	`, userID, tentID)
+	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"success": false, "error": "Failed to save tent"})
 		return
+	}
+
+	// Only on an actual new save, not every idempotent re-call — tapping an
+	// already-saved heart shouldn't re-push the same confirmation.
+	if tag.RowsAffected() > 0 {
+		notify.SendToUser(h.db, userID, "Saved to your wishlist! ❤️",
+			"You can find it anytime in your Wishlist.", "wishlist")
 	}
 
 	c.JSON(http.StatusOK, gin.H{

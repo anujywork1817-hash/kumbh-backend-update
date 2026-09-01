@@ -10,6 +10,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/kumbh/capsule-booking/internal/notify"
 )
 
 type Handler struct {
@@ -136,6 +137,10 @@ func (h *Handler) Create(c *gin.Context) {
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"success": false, "error": "Failed to create news item"})
 		return
+	}
+
+	if published {
+		notify.SendToAll(h.db, "📰 "+n.Title, n.Body, "news")
 	}
 
 	c.JSON(http.StatusCreated, gin.H{"success": true, "data": n})

@@ -59,6 +59,8 @@ func (h *Handler) StartExpirySweeper(ctx context.Context) {
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
+				h.sendPaymentReminders(ctx)
+
 				tag, err := h.db.Exec(ctx, `
                     UPDATE bookings
                     SET status = 'cancelled', cancelled_at = NOW(),
@@ -74,6 +76,41 @@ func (h *Handler) StartExpirySweeper(ctx context.Context) {
 			}
 		}
 	}()
+}
+
+// sendPaymentReminders nudges guests who've had a pending booking sitting
+// unpaid for a few minutes — a single push partway through the hold window,
+// well before it actually expires and its dates release (pendingHoldMinutes
+// above). payment_reminder_sent stops it firing more than once per booking.
+func (h *Handler) sendPaymentReminders(ctx context.Context) {
+	rows, err := h.db.Query(ctx, `
+        UPDATE bookings SET payment_reminder_sent = true
+        WHERE status = 'pending' AND payment_reminder_sent = false
+          AND created_at <= NOW() - INTERVAL '5 minutes'
+        RETURNING user_id, booking_ref
+    `)
+	if err != nil {
+		fmt.Printf("Payment reminder sweep failed: %v\n", err)
+		return
+	}
+
+	type due struct{ userID, ref string }
+	var pending []due
+	for rows.Next() {
+		var d due
+		if rows.Scan(&d.userID, &d.ref) == nil {
+			pending = append(pending, d)
+		}
+	}
+	rows.Close()
+
+	for _, d := range pending {
+		notify.SendToUser(h.db, d.userID,
+			"Complete your payment ⏰",
+			fmt.Sprintf("Your booking %s is still pending payment — finish it soon before the tent's dates are released.", d.ref),
+			"payment",
+		)
+	}
 }
 
 // AdditionalGuest is one guest beyond the primary (booking) guest — their

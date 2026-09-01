@@ -2,6 +2,7 @@ package events
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"strings"
 	"time"
@@ -9,6 +10,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/kumbh/capsule-booking/internal/notify"
 )
 
 type Handler struct {
@@ -167,4 +169,138 @@ func (h *Handler) Delete(c *gin.Context) {
 	}
 
 	c.JSON(http.StatusOK, gin.H{"success": true, "message": "Event deleted"})
+}
+
+// ── Guest reminders ─────────────────────────────────────────────────────
+
+type reminderRequest struct {
+	// Hours before the event (00:00 on event_date) to send the push.
+	// 24 = "remind me the day before".
+	LeadHours int `json:"lead_hours"`
+}
+
+// SetReminder — POST /api/v1/events/:id/reminder (authenticated). Upserts,
+// so tapping "remind me" again with a different lead time just changes it
+// rather than erroring or creating a duplicate.
+func (h *Handler) SetReminder(c *gin.Context) {
+	userID := c.GetString("user_id")
+	eventID := c.Param("id")
+
+	var req reminderRequest
+	_ = c.ShouldBindJSON(&req)
+	if req.LeadHours <= 0 {
+		req.LeadHours = 24
+	}
+
+	var exists bool
+	if err := h.db.QueryRow(context.Background(),
+		`SELECT EXISTS (SELECT 1 FROM kumbh_events WHERE id = $1)`, eventID,
+	).Scan(&exists); err != nil || !exists {
+		c.JSON(http.StatusNotFound, gin.H{"success": false, "error": "Event not found"})
+		return
+	}
+
+	_, err := h.db.Exec(context.Background(), `
+        INSERT INTO event_reminders (id, user_id, event_id, lead_hours, sent)
+        VALUES ($1, $2, $3, $4, false)
+        ON CONFLICT (user_id, event_id)
+        DO UPDATE SET lead_hours = $4, sent = false
+    `, uuid.New(), userID, eventID, req.LeadHours)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"success": false, "error": "Failed to set reminder"})
+		return
+	}
+
+	c.JSON(http.StatusOK, gin.H{"success": true, "message": "Reminder set"})
+}
+
+// RemoveReminder — DELETE /api/v1/events/:id/reminder (authenticated).
+func (h *Handler) RemoveReminder(c *gin.Context) {
+	userID := c.GetString("user_id")
+	eventID := c.Param("id")
+	h.db.Exec(context.Background(),
+		`DELETE FROM event_reminders WHERE user_id = $1 AND event_id = $2`,
+		userID, eventID)
+	c.JSON(http.StatusOK, gin.H{"success": true, "message": "Reminder removed"})
+}
+
+// GetReminder — GET /api/v1/events/:id/reminder (authenticated). Lets the
+// calendar screen show "reminder set for X hours before" instead of a bare
+// toggle with no memory of what was chosen.
+func (h *Handler) GetReminder(c *gin.Context) {
+	userID := c.GetString("user_id")
+	eventID := c.Param("id")
+
+	var leadHours int
+	err := h.db.QueryRow(context.Background(),
+		`SELECT lead_hours FROM event_reminders WHERE user_id = $1 AND event_id = $2`,
+		userID, eventID,
+	).Scan(&leadHours)
+	if err != nil {
+		c.JSON(http.StatusOK, gin.H{"success": true, "data": nil})
+		return
+	}
+
+	c.JSON(http.StatusOK, gin.H{
+		"success": true,
+		"data":    gin.H{"lead_hours": leadHours},
+	})
+}
+
+// StartReminderSweeper periodically fires any snan/event reminder whose
+// lead time has arrived. Call once at startup; runs for the life of the
+// process.
+func (h *Handler) StartReminderSweeper(ctx context.Context) {
+	ticker := time.NewTicker(30 * time.Minute)
+	go func() {
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				h.fireDueReminders(ctx)
+			}
+		}
+	}()
+}
+
+func (h *Handler) fireDueReminders(ctx context.Context) {
+	rows, err := h.db.Query(ctx, `
+        UPDATE event_reminders er
+        SET sent = true
+        FROM kumbh_events ke
+        WHERE er.event_id = ke.id
+          AND er.sent = false
+          AND ke.event_date::timestamptz - (er.lead_hours || ' hours')::interval <= NOW()
+          -- Don't fire for a date that's already passed — a guest who sets
+          -- a reminder late shouldn't get a push for something already over.
+          AND ke.event_date >= CURRENT_DATE
+        RETURNING er.user_id, ke.title, ke.event_date
+    `)
+	if err != nil {
+		fmt.Printf("Event reminder sweep failed: %v\n", err)
+		return
+	}
+
+	type due struct {
+		userID, title string
+		eventDate     time.Time
+	}
+	var items []due
+	for rows.Next() {
+		var d due
+		if rows.Scan(&d.userID, &d.title, &d.eventDate) == nil {
+			items = append(items, d)
+		}
+	}
+	rows.Close()
+
+	for _, d := range items {
+		notify.SendToUser(h.db, d.userID,
+			"🙏 "+d.title+" is coming up",
+			fmt.Sprintf("Reminder: %s is on %s.", d.title, d.eventDate.Format("Jan 2, 2006")),
+			"event",
+		)
+	}
 }

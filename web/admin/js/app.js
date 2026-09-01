@@ -13,6 +13,10 @@ import refunds from './views/refunds.js';
 import news from './views/news.js';
 import events from './views/events.js';
 import offers from './views/offers.js';
+import coupons from './views/coupons.js';
+import audit from './views/audit.js';
+import notify from './views/notify.js';
+import settings from './views/settings.js';
 
 const ROUTES = {
   dashboard: { title: 'Dashboard', view: dashboard },
@@ -26,6 +30,10 @@ const ROUTES = {
   news: { title: 'News', view: news },
   events: { title: 'Kumbh Calendar', view: events },
   offers: { title: 'Offers', view: offers },
+  coupons: { title: 'Coupons', view: coupons },
+  audit: { title: 'Audit Log', view: audit },
+  notify: { title: 'Send Notification', view: notify },
+  settings: { title: 'Settings', view: settings },
 };
 
 const el = {

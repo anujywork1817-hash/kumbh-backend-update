@@ -2,12 +2,16 @@ package mailer
 
 import (
 	"bytes"
+	"crypto/rand"
+	"encoding/hex"
 	"fmt"
 	"html/template"
 	"net/smtp"
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
+	"time"
 )
 
 type Mailer struct {
@@ -16,6 +20,20 @@ type Mailer struct {
 	username string
 	password string
 	from     string
+}
+
+// domainFromAddr pulls the host out of a "Name <user@host>" or bare
+// "user@host" From value, for building a Message-ID that matches the sender.
+func domainFromAddr(from string) string {
+	s := from
+	if i := strings.LastIndex(s, "<"); i != -1 {
+		s = s[i+1:]
+	}
+	s = strings.TrimSuffix(strings.TrimSpace(s), ">")
+	if at := strings.LastIndex(s, "@"); at != -1 {
+		return s[at+1:]
+	}
+	return "localhost"
 }
 
 func New() *Mailer {
@@ -47,9 +65,27 @@ func (m *Mailer) Send(to, subject, tmplName string, data interface{}) error {
 		return fmt.Errorf("execute template: %w", err)
 	}
 
-	msg := "MIME-version: 1.0;\nContent-Type: text/html; charset=\"UTF-8\";\r\n"
-	msg += fmt.Sprintf("From: %s\r\nTo: %s\r\nSubject: %s\r\n\r\n", m.from, to, subject)
-	msg += body.String()
+	// A full, well-formed header block. Date and Message-ID are not optional
+	// in practice — Gmail and most filters treat mail without them as a spam
+	// signal, which is what was landing the verification code in nobody's
+	// inbox. domainFromAddr keeps the Message-ID host aligned with the From.
+	idBytes := make([]byte, 8)
+	_, _ = rand.Read(idBytes)
+	messageID := fmt.Sprintf("<%s.%d@%s>", hex.EncodeToString(idBytes),
+		time.Now().UnixNano(), domainFromAddr(m.from))
+
+	var h strings.Builder
+	h.WriteString("From: " + m.from + "\r\n")
+	h.WriteString("To: " + to + "\r\n")
+	h.WriteString("Subject: " + subject + "\r\n")
+	h.WriteString("Date: " + time.Now().Format(time.RFC1123Z) + "\r\n")
+	h.WriteString("Message-ID: " + messageID + "\r\n")
+	h.WriteString("MIME-Version: 1.0\r\n")
+	h.WriteString("Content-Type: text/html; charset=\"UTF-8\"\r\n")
+	h.WriteString("Content-Transfer-Encoding: 8bit\r\n")
+	h.WriteString("\r\n")
+
+	msg := h.String() + body.String()
 
 	addr := fmt.Sprintf("%s:%d", m.host, m.port)
 	auth := smtp.PlainAuth("", m.username, m.password, m.host)

@@ -1,0 +1,290 @@
+================================================================================
+ONE TENT / KUMBH CAPSULE BOOKING — FULL APPLICATION FLOW
+================================================================================
+Generated: 2026-09-01
+
+This document describes the complete end-to-end flow of the system:
+  1. System overview & components
+  2. Guest-facing mobile app flow (Flutter)
+  3. Backend API flow (Go)
+  4. Admin panel flow (web/admin)
+  5. Notification flow (push/email/WhatsApp)
+  6. Payment & refund flow
+  7. Deployment / infrastructure flow
+
+--------------------------------------------------------------------------------
+1. SYSTEM OVERVIEW
+--------------------------------------------------------------------------------
+
+Components:
+  - Guest mobile app   : Flutter app "One Tent" (package com.kumbh.one_tent)
+                         Repo: kumbh_visitor
+  - Backend API        : Go (Gin framework), REST API, deployed on AWS
+                         Elastic Beanstalk. Repo: kumbh-backend-update
+  - Database           : PostgreSQL on AWS RDS
+  - Admin panel        : Vanilla JS single-page app served from web/admin/,
+                         talks to the same backend under /api/v1/admin/*
+  - Push notifications : Firebase Cloud Messaging (FCM), sent via FCM HTTP v1
+                         API directly from the Go backend
+  - Email              : SMTP (Gmail)
+  - WhatsApp           : Meta Cloud API (booking confirmation + QR code)
+  - Payments           : Razorpay
+  - AI support chat     : Groq (OpenAI-compatible chat completions)
+  - News                : NewsAPI.org (primary) + GNews.io (fallback), plus
+                         admin-posted announcements
+
+Production infra:
+  - EB environment : kumbh-backend-prod (ap-south-1)
+  - RDS instance   : kumbh-backend-db.c12wueweo2b2.ap-south-1.rds.amazonaws.com
+  - S3 bucket      : elasticbeanstalk-ap-south-1-821279529027 (deploy bundles)
+
+--------------------------------------------------------------------------------
+2. GUEST APP FLOW (Flutter — kumbh_visitor / "One Tent")
+--------------------------------------------------------------------------------
+
+STEP 1 — App launch
+  main.dart initializes Firebase (Firebase.initializeApp), then loads the
+  root widget. On first frame after login/home, PushService.instance.init()
+  runs once per session:
+    - Requests notification permission (Android 13+ / iOS)
+    - Registers a local-notification channel ("one_tent_default")
+    - Fetches the FCM device token and POSTs it to the backend
+      (POST /api/v1/notifications/token) so the backend can push to this
+      device later
+    - Listens for foreground messages (shows a local notification) and
+      for notification taps (deep-links into the right screen via GoRouter)
+
+STEP 2 — Authentication
+  - Guest signs up / logs in (email + password, JWT-based)
+  - JWT access + refresh tokens stored client-side, attached to every
+    subsequent API call as `Authorization: Bearer <token>`
+
+STEP 3 — Home / browse
+  - Home screen shows featured tents, current offers, and news
+  - Bottom navigation: Home / Search / Bookings / News / Profile
+  - TentProvider loads live currency exchange rates once per session so
+    prices can be shown in the guest's preferred currency everywhere
+
+STEP 4 — Search & tent selection
+  - Guest searches/filters tents (dates, capacity, amenities, price)
+  - Tapping a tent opens its detail page (photos, amenities, price
+    breakdown, availability calendar)
+
+STEP 5 — Wishlist ("favorite")
+  - Guest can heart/save a tent to their wishlist
+  - Backend confirms the save and fires a push notification:
+    "Saved to your wishlist! ❤️ — You can find it anytime in your Wishlist."
+
+STEP 6 — Booking & checkout
+  - Guest selects dates, number of guests, add-ons/offers
+  - Booking created with status = "pending" (pending payment)
+  - Razorpay checkout opens; guest completes payment
+  - On successful payment confirmation:
+      - Booking status -> "confirmed"
+      - Push + in-app notification sent (booking confirmed)
+      - WhatsApp message sent with tent details + check-in QR code
+      - Confirmation email sent via SMTP
+  - If payment is left incomplete for 5+ minutes:
+      - A background sweeper (StartExpirySweeper in booking/handler.go)
+        detects the stale pending booking and sends a payment-pending
+        reminder push: "Complete your payment ⏰ — Your booking <ref> is
+        still pending payment — finish it soon before the tent's dates
+        are released."
+      - If it stays pending beyond the configured expiry window, the
+        booking is auto-cancelled and the tent's dates are released
+
+STEP 7 — Passport / document upload
+  - Guest uploads passport/ID for verification (required before check-in
+    for certain bookings)
+  - Admin reviews and approves/rejects from the admin panel
+    (PATCH /admin/users/:id/passport)
+  - Guest gets a notification either way
+
+STEP 8 — Kumbh Calendar & snan reminders
+  - Guest browses upcoming Kumbh events/snan dates
+  - Guest can opt into a reminder for a specific event with a chosen lead
+    time (e.g. "remind me 24 hours before")
+  - A background sweeper (fireDueReminders in events/handler.go) fires a
+    push notification when the lead time is reached:
+    e.g. "🙏 Mauni Amavasya snan begins in 24 hours"
+
+STEP 9 — My Bookings
+  - Guest views upcoming/past bookings, booking status, check-in QR code
+  - Cancellation flow: guest requests cancellation -> refund policy tiers
+    applied (REFUND_POLICY_TIERS env var, e.g. 100% if 7+ days out,
+    75% if 3+ days, etc.) -> refund processed via Razorpay -> webhook
+    updates refund status -> push notification sent on completion
+
+STEP 10 — News
+  - Guest sees news feed: pulled from NewsAPI/GNews + admin-posted items
+  - When admin publishes a news item, every guest with a registered
+    device gets a broadcast push: "📰 <title>"
+
+STEP 11 — AI support chat
+  - Guest can chat with an AI assistant (Groq-backed) for help; falls
+    back to a "Call us" option if GROQ_API_KEY isn't configured
+
+STEP 12 — Notifications screen (in-app)
+  - All the push events above are also stored as rows in the
+    `notifications` table and shown in-app (GET /api/v1/notifications)
+  - Guest can mark all as read (PATCH /api/v1/notifications/read-all)
+
+--------------------------------------------------------------------------------
+3. BACKEND API FLOW (Go — kumbh-backend-update)
+--------------------------------------------------------------------------------
+
+Entry point: cmd/api/main.go
+  - Loads config/env, connects to Postgres via pgxpool
+  - Registers middleware: CORS, Logger, Recovery, rate limiting
+  - Registers route groups:
+      /api/v1/...            -> public + guest routes (auth required via
+                                 middleware.AuthRequired() where relevant)
+      /api/v1/admin/...      -> admin-only routes, gated by
+                                 middleware.AuthRequired() +
+                                 middleware.AdminOnly(), and every
+                                 mutating (non-GET) call is additionally
+                                 recorded by middleware.AuditLog()
+  - Starts background sweepers as goroutines on boot:
+      - bookingHandler.StartExpirySweeper   -> cancels stale pending
+                                                bookings + sends payment
+                                                reminders
+      - eventsHandler.StartReminderSweeper  -> fires due snan/event
+                                                reminders
+
+Request lifecycle (typical write endpoint, e.g. creating a coupon):
+  1. Gin router matches route -> AuthRequired() validates JWT, sets
+     user_id/user_email/user_role in context
+  2. AdminOnly() checks role == admin
+  3. AuditLog() wraps the handler: lets it run, then (for non-GET)
+     inserts a row into audit_logs with actor, method, path, status, ip
+  4. Handler validates the request body (validate() method pattern),
+     runs the SQL via pgx, returns a JSON envelope:
+     { "success": bool, "data": ..., "error": "..." }
+
+Notification dispatch (internal/notify):
+  - SendToUser(db, userID, title, body, type):
+      1. Inserts a row into `notifications` (in-app history)
+      2. Looks up all device_tokens for that user
+      3. Fetches a fresh OAuth2 token via the Firebase service-account
+         credentials (golang.org/x/oauth2/google)
+      4. POSTs to https://fcm.googleapis.com/v1/projects/<project>/
+         messages:send for each device token
+      5. Prunes any token FCM reports as UNREGISTERED
+  - SendToAll(db, title, body, type): fetches every user id, calls
+    SendToUser for each (used for news broadcasts and the admin
+    "broadcast to everyone" composer)
+
+--------------------------------------------------------------------------------
+4. ADMIN PANEL FLOW (web/admin — vanilla JS)
+--------------------------------------------------------------------------------
+
+Login:
+  - Admin logs in with email/password (ADMIN_EMAIL/ADMIN_PASSWORD are the
+    seeded defaults) -> JWT stored client-side -> hash-based router
+    (app.js) shows the app shell
+
+Navigation (sidebar, each maps to a view module in web/admin/js/views/):
+  - Dashboard            -> overall KPIs
+  - Finance              -> revenue, payments, exchange rates, FX report
+  - Expenses             -> expense tracking
+  - Bookings             -> list/search/filter all bookings, export CSV,
+                             update status/notes
+  - Check-in Desk        -> front-desk check-in flow
+  - Tents                -> CRUD + toggle active/inactive
+  - Guests               -> guest list, passport review/approve/reject
+  - Refunds              -> approve/reject/retry refunds
+  - News                 -> CRUD; publishing triggers a push broadcast
+  - Kumbh Calendar        -> CRUD for events/snan dates
+  - Offers               -> CRUD for promotional offers
+  - Coupons              -> create/list/toggle active/delete discount
+                             codes (percent or flat, optional expiry and
+                             max-uses cap). NOTE: redemption at checkout
+                             is not yet wired into the booking flow —
+                             this only manages the codes themselves.
+  - Audit Log            -> read-only feed of every mutating admin
+                             action (who, what endpoint, when, result,
+                             from which IP), filterable by admin email
+  - Send Notification    -> compose an ad-hoc push, either to one guest
+                             (by email) or broadcast to every guest with
+                             a registered device
+  - Settings             -> support phone/email, WhatsApp number,
+                             maintenance mode + message, minimum advance
+                             booking days — read by the guest app on
+                             startup via the public GET /api/v1/settings
+
+Every create/update/delete an admin performs anywhere in the panel is
+transparently recorded in the Audit Log via the AuditLog middleware —
+no per-feature wiring needed.
+
+--------------------------------------------------------------------------------
+5. NOTIFICATION FLOW (all trigger points)
+--------------------------------------------------------------------------------
+
+  Event                          Trigger                        Channel(s)
+  ------------------------------ ------------------------------ -----------
+  Booking confirmed              Payment webhook succeeds        Push, WhatsApp, Email
+  Booking cancelled              Guest/admin cancels              Push
+  Payment pending (abandoned)    5+ min in "pending" status       Push
+  Wishlist item saved            Guest hearts a tent              Push
+  News published                 Admin publishes a news item      Push (broadcast)
+  Snan/event reminder             Lead-time reached (per guest)   Push
+  Passport approved/rejected     Admin reviews document           Push
+  Refund processed                Razorpay webhook confirms        Push
+  Ad-hoc / manual                 Admin uses "Send Notification"   Push (one or broadcast)
+
+All pushes also create an in-app notification row, so the guest sees the
+same event both as a phone notification and inside the app's
+Notifications screen, even if the push itself was missed/disabled.
+
+--------------------------------------------------------------------------------
+6. PAYMENT & REFUND FLOW
+--------------------------------------------------------------------------------
+
+  1. Guest checks out -> backend creates a Razorpay order
+  2. Guest completes payment in the Razorpay checkout UI
+  3. Razorpay calls the backend webhook (POST /api/v1/payments/webhook)
+  4. Backend verifies the webhook signature (RAZORPAY_WEBHOOK_SECRET)
+  5. Booking status updated to "confirmed"; confirmation notifications
+     fire (push + WhatsApp + email)
+  6. Cancellation -> refund policy tiers (REFUND_POLICY_TIERS) determine
+     the refund percentage based on hours-before-check-in
+  7. Refund requested via Razorpay API; status starts "pending"
+  8. Razorpay sends refund.processed / refund.failed webhook ->
+     backend updates refund status -> guest notified
+
+--------------------------------------------------------------------------------
+7. DEPLOYMENT FLOW
+--------------------------------------------------------------------------------
+
+Backend (Go) + Admin panel (static JS) are deployed together as one
+Elastic Beanstalk application bundle:
+
+  1. `go build ./...` locally to confirm everything compiles
+  2. Build a deploy zip (Python zipfile, NOT PowerShell Compress-Archive
+     — it corrupts directory structure) excluding .git, uploads,
+     compiled binaries, node_modules
+  3. Verify the zip: extract to a clean temp dir, `go build ./cmd/api`
+     against the extracted copy
+  4. Upload the zip to S3 (elasticbeanstalk-ap-south-1-821279529027)
+  5. `aws elasticbeanstalk create-application-version` with that S3 key
+  6. `aws elasticbeanstalk update-environment --version-label <label>`
+     against kumbh-backend-prod
+  7. Poll `describe-environments` until Status=Ready, Health=Green
+  8. Smoke-test a real endpoint (e.g. GET /api/v1/settings) to confirm
+     the new code is actually serving traffic, not just "healthy"
+
+Database migrations (migrations/*.sql) are applied directly via psql
+against the RDS instance before or alongside a code deploy — every
+migration in this project is written idempotently (CREATE TABLE IF NOT
+EXISTS / CREATE INDEX IF NOT EXISTS) so re-running one is always safe.
+
+Secrets (Firebase service-account key, DB password, etc.) are stored as
+EB environment variables. The Firebase key specifically is stored
+base64-encoded (FIREBASE_SERVICE_ACCOUNT_JSON_B64) because the raw JSON
+contains a PEM private key with embedded newlines that gets silently
+corrupted passing through some serialization layers — base64 survives
+intact and is decoded in Go before use.
+
+================================================================================
+END OF DOCUMENT
+================================================================================

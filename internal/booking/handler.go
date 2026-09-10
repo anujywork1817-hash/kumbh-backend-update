@@ -14,6 +14,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/kumbh/capsule-booking/internal/coupons"
 	"github.com/kumbh/capsule-booking/internal/mailer"
 	"github.com/kumbh/capsule-booking/internal/notify"
 	"github.com/kumbh/capsule-booking/internal/refund"
@@ -149,6 +150,10 @@ type Booking struct {
 	SGSTAmount   float64   `json:"sgst_amount"`
 	GSTRate      float64   `json:"gst_rate"`
 	TotalAmount  float64   `json:"total_amount"`
+	// CouponCode/DiscountAmount reflect what was actually applied to this
+	// room's charge — DiscountAmount is 0 (CouponCode nil) when none was.
+	CouponCode     *string `json:"coupon_code,omitempty"`
+	DiscountAmount float64 `json:"discount_amount"`
 	// DisplayCurrency/ExchangeRate/ForeignAmount are a booking-time snapshot
 	// for foreign guests — the actual Razorpay charge is always TotalAmount
 	// in INR; these are only what the guest was shown. See migration 017.
@@ -160,6 +165,12 @@ type Booking struct {
 	QRToken          string            `json:"qr_token,omitempty"`
 	AdditionalGuests []AdditionalGuest `json:"additional_guests"`
 	CreatedAt        time.Time         `json:"created_at"`
+	// Children traveling with the party — see childFeePerHead. Only the
+	// primary (first) room in a multi-room booking carries the fee; the
+	// counts themselves are informational on every room.
+	ChildrenUnder5 int     `json:"children_under5"`
+	ChildrenAbove5 int     `json:"children_above5"`
+	ChildFee       float64 `json:"child_fee"`
 
 	// Set only when this booking was created as part of a multi-room
 	// "Rooms & Guests" checkout (room_count > 1) — see migration 018. All
@@ -219,7 +230,20 @@ type CreateBookingRequest struct {
 	// tent — when RoomCount > 1 we also auto-allocate that many more
 	// available tents of the same type for the same dates.
 	RoomCount int `json:"room_count"`
+	// Optional coupon code applied at checkout — re-validated server-side
+	// (never trust the discount the client shows) before it affects the
+	// actual charge.
+	CouponCode string `json:"coupon_code"`
+	// Children traveling with the party. Under-5s are free and only kept
+	// for the record; above-5s each add childFeePerHead to the charge —
+	// once per booking, not per night and not split across rooms.
+	ChildrenUnder5 int `json:"children_under5"`
+	ChildrenAbove5 int `json:"children_above5"`
 }
+
+// childFeePerHead is the flat, one-time charge for each child above 5
+// years old traveling with the party. Children 5 and under are free.
+const childFeePerHead = 500.0
 
 // validateAdditionalGuests checks that exactly (guests-1) additional guests
 // were provided — the primary guest is whoever is booking, so a party of 2
@@ -370,6 +394,85 @@ func (h *Handler) CheckAvailability(c *gin.Context) {
 	}})
 }
 
+// GetCalendarAvailability returns, for every day in the requested month, how
+// many tents of the same type as :id are still free — the real per-day
+// signal the booking calendar colors green ("plenty free"), yellow ("few
+// remain"), or red ("fully booked") instead of guessing.
+// GET /api/v1/tents/:id/day-availability?month=YYYY-MM
+func (h *Handler) GetCalendarAvailability(c *gin.Context) {
+	id := c.Param("id")
+	month := c.Query("month")
+	monthStart, err := time.Parse("2006-01", month)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"success": false, "error": "Provide month as YYYY-MM"})
+		return
+	}
+	monthEnd := monthStart.AddDate(0, 1, 0)
+
+	ctx := context.Background()
+	var tentType string
+	if err := h.db.QueryRow(ctx, `SELECT type FROM tents WHERE id = $1`, id).Scan(&tentType); err != nil {
+		c.JSON(http.StatusNotFound, gin.H{"success": false, "error": "Tent not found"})
+		return
+	}
+
+	var total int
+	h.db.QueryRow(ctx, `SELECT COUNT(*) FROM tents WHERE type = $1 AND is_active = true`, tentType).Scan(&total)
+
+	// Every booking of this tent type that overlaps the month at all —
+	// per-day occupancy below is computed in Go from these ranges rather
+	// than a day-by-day SQL scan.
+	rows, err := h.db.Query(ctx, `
+        SELECT check_in_date, check_out_date FROM bookings
+        WHERE tent_id IN (SELECT id FROM tents WHERE type = $1)
+          AND `+notExpiredClause+`
+          AND check_in_date < $3 AND check_out_date > $2
+    `, tentType, monthStart, monthEnd)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"success": false, "error": "Failed to load availability"})
+		return
+	}
+	type span struct{ in, out time.Time }
+	var spans []span
+	for rows.Next() {
+		var in, out time.Time
+		if err := rows.Scan(&in, &out); err == nil {
+			spans = append(spans, span{in, out})
+		}
+	}
+	rows.Close()
+
+	daysInMonth := monthEnd.Sub(monthStart).Hours() / 24
+	days := make([]gin.H, 0, int(daysInMonth))
+	for d := monthStart; d.Before(monthEnd); d = d.AddDate(0, 0, 1) {
+		booked := 0
+		for _, s := range spans {
+			if d.Before(s.out) && !d.Before(s.in) {
+				booked++
+			}
+		}
+		free := total - booked
+		if free < 0 {
+			free = 0
+		}
+		status := "available"
+		if total == 0 || free == 0 {
+			status = "booked"
+		} else if free < total {
+			status = "limited"
+		}
+		days = append(days, gin.H{
+			"date":   d.Format("2006-01-02"),
+			"total":  total,
+			"booked": booked,
+			"free":   free,
+			"status": status,
+		})
+	}
+
+	c.JSON(http.StatusOK, gin.H{"success": true, "data": days})
+}
+
 func (h *Handler) CreateBooking(c *gin.Context) {
 	userID := c.GetString("user_id")
 	var req CreateBookingRequest
@@ -470,6 +573,24 @@ func (h *Handler) CreateBooking(c *gin.Context) {
 
 	nights := int(checkOut.Sub(checkIn).Hours() / 24)
 
+	// Coupon — re-validated here regardless of what the client showed, since
+	// that's just a preview. A code that's expired/exhausted/wrong by the
+	// time the booking is actually created is silently dropped (0 discount)
+	// rather than failing the whole booking over a coupon glitch.
+	var appliedCoupon coupons.Coupon
+	var couponApplied bool
+	if req.CouponCode != "" {
+		appliedCoupon, couponApplied = coupons.Lookup(h.db, req.CouponCode)
+	}
+	totalPreTaxBase := 0.0
+	for _, rt := range allocated {
+		totalPreTaxBase += float64(nights) * rt.PricePerDay
+	}
+	totalDiscount := 0.0
+	if couponApplied {
+		totalDiscount = coupons.Discount(appliedCoupon, totalPreTaxBase)
+	}
+
 	// Split the total guest count across rooms as evenly as possible — the
 	// first (remainder) rooms get one extra guest. Only the first (primary)
 	// room keeps the full named additional-guest roster; the app doesn't yet
@@ -520,6 +641,11 @@ func (h *Handler) CreateBooking(c *gin.Context) {
 	}
 	defer tx.Rollback(ctx)
 
+	// Child fee is untaxed and charged once for the whole party — attached
+	// only to the primary (first) room's total below, not split or
+	// duplicated across rooms in a multi-room booking.
+	childFee := float64(req.ChildrenAbove5) * childFeePerHead
+
 	bookings := make([]Booking, 0, roomCount)
 	for i, rt := range allocated {
 		roomGuests := perRoomGuests[i]
@@ -530,10 +656,26 @@ func (h *Handler) CreateBooking(c *gin.Context) {
 		roomAdditionalGuestsJSON, _ := json.Marshal(roomAdditionalGuests)
 
 		roomBase := float64(nights) * rt.PricePerDay
+		// This room's share of the coupon discount, proportional to its
+		// share of the pre-tax total — so tax is computed on the actually
+		// discounted amount, not the sticker price.
+		roomDiscount := 0.0
+		if totalDiscount > 0 && totalPreTaxBase > 0 {
+			roomDiscount = totalDiscount * (roomBase / totalPreTaxBase)
+		}
+		roomTaxableBase := roomBase - roomDiscount
 		roomGSTRate := gstRateForTent(rt.PricePerDay)
-		roomCGST := roomBase * roomGSTRate / 100 / 2
-		roomSGST := roomBase * roomGSTRate / 100 / 2
-		roomTotal := roomBase + roomCGST + roomSGST
+		roomCGST := roomTaxableBase * roomGSTRate / 100 / 2
+		roomSGST := roomTaxableBase * roomGSTRate / 100 / 2
+		roomChildFee := 0.0
+		roomChildrenUnder5 := 0
+		roomChildrenAbove5 := 0
+		if i == 0 {
+			roomChildFee = childFee
+			roomChildrenUnder5 = req.ChildrenUnder5
+			roomChildrenAbove5 = req.ChildrenAbove5
+		}
+		roomTotal := roomTaxableBase + roomCGST + roomSGST + roomChildFee
 
 		var roomForeign *float64
 		if haveForeign {
@@ -546,33 +688,49 @@ func (h *Handler) CreateBooking(c *gin.Context) {
 		bookingRef := fmt.Sprintf("KMB-%d-%s", time.Now().Year(),
 			strings.ToUpper(strings.ReplaceAll(newID.String(), "-", "")[:8]))
 
+		var couponCodeParam *string
+		if couponApplied {
+			couponCodeParam = &appliedCoupon.Code
+		}
+
 		var b Booking
 		var additionalGuestsRaw []byte
 		err = tx.QueryRow(ctx, `
             INSERT INTO bookings (id, booking_ref, user_id, tent_id, check_in_date, check_out_date,
                 nights, guests, base_amount, cgst_amount, sgst_amount, gst_rate, total_amount,
                 display_currency, exchange_rate, foreign_amount,
-                status, special_request, qr_token, additional_guests, group_id, created_at, updated_at)
-            VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,'pending',$17,$18,$19::jsonb,$20,NOW(),NOW())
+                status, special_request, qr_token, additional_guests, group_id,
+                coupon_code, discount_amount, children_under5, children_above5, child_fee,
+                created_at, updated_at)
+            VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,'pending',$17,$18,$19::jsonb,$20,$21,$22,$23,$24,$25,NOW(),NOW())
             RETURNING id, booking_ref, user_id, tent_id, check_in_date, check_out_date,
                 nights, guests, base_amount, cgst_amount, sgst_amount, gst_rate, total_amount,
                 display_currency, exchange_rate, foreign_amount,
-                status, special_request, qr_token, additional_guests, created_at
+                status, special_request, qr_token, additional_guests,
+                coupon_code, discount_amount, children_under5, children_above5, child_fee, created_at
         `, newID, bookingRef, userID, rt.ID, checkIn, checkOut,
 			nights, roomGuests, roomBase, roomCGST, roomSGST, roomGSTRate, roomTotal,
 			displayCurrency, exchangeRate, roomForeign,
 			req.SpecialRequest, qrToken, string(roomAdditionalGuestsJSON), groupID,
+			couponCodeParam, roomDiscount, roomChildrenUnder5, roomChildrenAbove5, roomChildFee,
 		).Scan(&b.ID, &b.BookingRef, &b.UserID, &b.TentID, &b.CheckInDate, &b.CheckOutDate,
 			&b.Nights, &b.Guests, &b.BaseAmount, &b.CGSTAmount, &b.SGSTAmount, &b.GSTRate, &b.TotalAmount,
 			&b.DisplayCurrency, &b.ExchangeRate, &b.ForeignAmount,
 			&b.Status, &b.SpecialRequest, &b.QRToken,
-			&additionalGuestsRaw, &b.CreatedAt)
+			&additionalGuestsRaw,
+			&b.CouponCode, &b.DiscountAmount, &b.ChildrenUnder5, &b.ChildrenAbove5, &b.ChildFee, &b.CreatedAt)
 		if err != nil {
 			c.JSON(http.StatusInternalServerError, gin.H{"success": false, "error": "Failed to create booking: " + err.Error()})
 			return
 		}
 		_ = json.Unmarshal(additionalGuestsRaw, &b.AdditionalGuests)
 		bookings = append(bookings, b)
+	}
+
+	// One usage per checkout, not per room — a 3-room booking with a coupon
+	// still only counts as one redemption against max_uses.
+	if couponApplied {
+		coupons.MarkUsed(ctx, tx, appliedCoupon.Code)
 	}
 
 	if err := tx.Commit(ctx); err != nil {
@@ -639,7 +797,8 @@ func (h *Handler) MyBookings(c *gin.Context) {
         SELECT id, booking_ref, user_id, tent_id, check_in_date, check_out_date,
                nights, guests, base_amount, cgst_amount, sgst_amount, gst_rate, total_amount,
                display_currency, exchange_rate, foreign_amount,
-               status, special_request, COALESCE(qr_token,''), additional_guests, created_at
+               status, special_request, COALESCE(qr_token,''), additional_guests, created_at,
+               children_under5, children_above5, child_fee
         FROM bookings WHERE user_id = $1 ORDER BY created_at DESC
     `, userID)
 	if err != nil {
@@ -656,7 +815,8 @@ func (h *Handler) MyBookings(c *gin.Context) {
 			&b.BaseAmount, &b.CGSTAmount, &b.SGSTAmount, &b.GSTRate, &b.TotalAmount,
 			&b.DisplayCurrency, &b.ExchangeRate, &b.ForeignAmount,
 			&b.Status, &b.SpecialRequest, &b.QRToken,
-			&additionalGuestsRaw, &b.CreatedAt); err != nil {
+			&additionalGuestsRaw, &b.CreatedAt,
+			&b.ChildrenUnder5, &b.ChildrenAbove5, &b.ChildFee); err != nil {
 			continue
 		}
 		_ = json.Unmarshal(additionalGuestsRaw, &b.AdditionalGuests)
@@ -677,14 +837,16 @@ func (h *Handler) GetBooking(c *gin.Context) {
         SELECT id, booking_ref, user_id, tent_id, check_in_date, check_out_date,
                nights, guests, base_amount, cgst_amount, sgst_amount, gst_rate, total_amount,
                display_currency, exchange_rate, foreign_amount,
-               status, special_request, COALESCE(qr_token,''), additional_guests, created_at
+               status, special_request, COALESCE(qr_token,''), additional_guests, created_at,
+               children_under5, children_above5, child_fee
         FROM bookings WHERE id = $1 AND user_id = $2
     `, id, userID).Scan(&b.ID, &b.BookingRef, &b.UserID, &b.TentID,
 		&b.CheckInDate, &b.CheckOutDate, &b.Nights, &b.Guests,
 		&b.BaseAmount, &b.CGSTAmount, &b.SGSTAmount, &b.GSTRate, &b.TotalAmount,
 		&b.DisplayCurrency, &b.ExchangeRate, &b.ForeignAmount,
 		&b.Status, &b.SpecialRequest, &b.QRToken,
-		&additionalGuestsRaw, &b.CreatedAt)
+		&additionalGuestsRaw, &b.CreatedAt,
+		&b.ChildrenUnder5, &b.ChildrenAbove5, &b.ChildFee)
 	if err != nil {
 		c.JSON(http.StatusNotFound, gin.H{"success": false, "error": "Booking not found"})
 		return

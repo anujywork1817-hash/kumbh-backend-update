@@ -154,6 +154,7 @@ func main() {
 		tents.GET("/availability", bookingHandler.CheckAvailability)
 		tents.GET("/:id", bookingHandler.GetTent)
 		tents.GET("/:id/reviews", reviewHandler.ListForTent)
+		tents.GET("/:id/day-availability", bookingHandler.GetCalendarAvailability)
 	}
 
 	// ── Public exchange rates (for the app's currency preview) ────────────
@@ -168,6 +169,8 @@ func main() {
 	// ── Public offers routes ────────────────────────────────────────────────
 	api.GET("/offers", offersHandler.List)
 	api.GET("/settings", settingsHandler.Get)
+	api.GET("/coupons", couponsHandler.ListActive)
+	api.GET("/coupons/validate", couponsHandler.Validate)
 
 	// ── Protected guest routes ────────────────────────────────────────────
 	guest := api.Group("")

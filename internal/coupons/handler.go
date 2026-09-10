@@ -2,12 +2,14 @@ package coupons
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"strings"
 	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -157,6 +159,119 @@ func (h *Handler) Toggle(c *gin.Context) {
 	}
 
 	c.JSON(http.StatusOK, gin.H{"success": true, "data": coupon})
+}
+
+// ── Public ───────────────────────────────────────────────────────────────
+
+// Lookup finds an active, in-date, not-yet-exhausted coupon by code (case
+// insensitive). Returns (Coupon, true) if it's currently redeemable, or
+// (_, false) if it doesn't exist or fails any of those checks — callers
+// don't need to distinguish why, just whether it can be applied right now.
+func Lookup(db *pgxpool.Pool, code string) (Coupon, bool) {
+	code = strings.ToUpper(strings.TrimSpace(code))
+	if code == "" {
+		return Coupon{}, false
+	}
+	row := db.QueryRow(context.Background(), `
+        SELECT id, code, discount_type, discount_value, is_active,
+               expires_at, max_uses, used_count, created_at, updated_at
+        FROM coupons WHERE code = $1
+    `, code)
+	coupon, err := scanCoupon(row)
+	if err != nil {
+		return Coupon{}, false
+	}
+	if !coupon.IsActive {
+		return Coupon{}, false
+	}
+	if coupon.ExpiresAt != nil {
+		expires, err := time.Parse("2006-01-02", *coupon.ExpiresAt)
+		if err == nil && time.Now().After(expires.Add(24*time.Hour)) {
+			return Coupon{}, false
+		}
+	}
+	if coupon.MaxUses != nil && coupon.UsedCount >= *coupon.MaxUses {
+		return Coupon{}, false
+	}
+	return coupon, true
+}
+
+// Discount computes how much a coupon takes off a pre-tax amount — a flat
+// coupon never discounts more than the amount itself (no negative totals).
+func Discount(coupon Coupon, preTaxAmount float64) float64 {
+	if coupon.DiscountType == "percent" {
+		return preTaxAmount * coupon.DiscountValue / 100
+	}
+	if coupon.DiscountValue > preTaxAmount {
+		return preTaxAmount
+	}
+	return coupon.DiscountValue
+}
+
+// MarkUsed increments a coupon's used_count by one — called once per
+// checkout (not once per room/tent in a multi-room booking), inside the
+// same transaction that creates the booking(s) it was applied to.
+func MarkUsed(ctx context.Context, tx pgx.Tx, code string) {
+	tx.Exec(ctx, `UPDATE coupons SET used_count = used_count + 1, updated_at = NOW() WHERE code = $1`,
+		strings.ToUpper(strings.TrimSpace(code)))
+}
+
+// ListActive — GET /api/v1/coupons. Public: just the codes + discount a
+// guest could try, for a "suggested codes" strip — never exposes used_count,
+// max_uses, or anything else internal.
+func (h *Handler) ListActive(c *gin.Context) {
+	rows, err := h.db.Query(context.Background(), `
+        SELECT code, discount_type, discount_value FROM coupons
+        WHERE is_active = true
+          AND (expires_at IS NULL OR expires_at >= CURRENT_DATE)
+          AND (max_uses IS NULL OR used_count < max_uses)
+        ORDER BY created_at DESC LIMIT 10
+    `)
+	if err != nil {
+		c.JSON(http.StatusOK, gin.H{"success": true, "data": []gin.H{}})
+		return
+	}
+	defer rows.Close()
+
+	type publicCoupon struct {
+		Code          string  `json:"code"`
+		DiscountType  string  `json:"discount_type"`
+		DiscountValue float64 `json:"discount_value"`
+	}
+	items := []publicCoupon{}
+	for rows.Next() {
+		var p publicCoupon
+		if rows.Scan(&p.Code, &p.DiscountType, &p.DiscountValue) == nil {
+			items = append(items, p)
+		}
+	}
+	c.JSON(http.StatusOK, gin.H{"success": true, "data": items})
+}
+
+// Validate — GET /api/v1/coupons/validate?code=X. Public: a guest checks a
+// code before it's applied to a real booking. Doesn't reserve or consume a
+// use — that only happens once the booking it's attached to is created.
+func (h *Handler) Validate(c *gin.Context) {
+	code := c.Query("code")
+	coupon, ok := Lookup(h.db, code)
+	if !ok {
+		c.JSON(http.StatusOK, gin.H{"success": true, "data": gin.H{
+			"valid": false, "message": "This coupon code isn't valid or has expired",
+		}})
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"success": true, "data": gin.H{
+		"valid":          true,
+		"code":           coupon.Code,
+		"discount_type":  coupon.DiscountType,
+		"discount_value": coupon.DiscountValue,
+		"message": func() string {
+			if coupon.DiscountType == "percent" {
+				return fmt.Sprintf("%.0f%% off applied!", coupon.DiscountValue)
+			}
+			return fmt.Sprintf("₹%.0f off applied!", coupon.DiscountValue)
+		}(),
+	}})
 }
 
 // Delete — DELETE /api/v1/admin/coupons/:id

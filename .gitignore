@@ -1,2 +1,13 @@
 
 .env
+
+# Secrets & local scratch — never commit
+kumbh_env_vars.txt
+ssm_params*.json
+fcm_*.txt
+env_settings.json
+deploy*.zip
+
+# Build artifacts
+/bin/
+*.exe

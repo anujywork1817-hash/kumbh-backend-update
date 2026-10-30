@@ -1,0 +1,36 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8"/>
+  <meta name="viewport" content="width=device-width, initial-scale=1.0"/>
+  <title>{{.Heading}}</title>
+  <style>
+    body { font-family: Arial, sans-serif; background: #f4f4f4; margin: 0; padding: 0; }
+    .container { max-width: 600px; margin: 30px auto; background: #fff; border-radius: 8px; overflow: hidden; box-shadow: 0 2px 8px rgba(0,0,0,0.1); }
+    .header { background: #4A1000; padding: 30px; text-align: center; color: #fff; }
+    .header h1 { margin: 0; font-size: 24px; }
+    .header p { margin: 5px 0 0; opacity: 0.85; }
+    .body { padding: 30px; color: #333; font-size: 15px; line-height: 1.6; }
+    .body h2 { color: #4A1000; margin-top: 0; }
+    .time-box { background: #fff8ec; border-left: 4px solid #D4891A; padding: 16px 20px; border-radius: 4px; margin: 20px 0; font-size: 18px; font-weight: bold; color: #4A1000; }
+    .footer { background: #f9f9f9; text-align: center; padding: 20px; font-size: 13px; color: #999; border-top: 1px solid #eee; }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <div class="header">
+      <h1>&#127957;&#65039; One Tent</h1>
+      <p>Nashik Kumbh Mela &mdash; Check-in</p>
+    </div>
+    <div class="body">
+      <h2>{{.Heading}}</h2>
+      <p>{{.Body}}</p>
+      <div class="time-box">Check-in time: {{.CheckInTime}}</div>
+    </div>
+    <div class="footer">
+      One Tent &middot; Nashik, Maharashtra, India<br/>
+      This is an automated notification.
+    </div>
+  </div>
+</body>
+</html>

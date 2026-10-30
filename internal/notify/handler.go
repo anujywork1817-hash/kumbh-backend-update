@@ -98,6 +98,27 @@ func (h *Handler) MarkAllRead(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{"success": true, "message": "All notifications marked as read"})
 }
 
+// MarkRead marks a single notification as read — tapping it in the list is
+// what should clear its unread dot, not just the "Mark all read" bulk
+// action. Scoped to user_id so a guest can't mark someone else's read by
+// guessing an id.
+func (h *Handler) MarkRead(c *gin.Context) {
+	userID := c.GetString("user_id")
+	id := c.Param("id")
+	tag, err := h.db.Exec(context.Background(), `
+		UPDATE notifications SET is_read = TRUE WHERE id = $1 AND user_id = $2
+	`, id, userID)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"success": false, "error": "Failed to update notification"})
+		return
+	}
+	if tag.RowsAffected() == 0 {
+		c.JSON(http.StatusNotFound, gin.H{"success": false, "error": "Notification not found"})
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"success": true, "message": "Notification marked as read"})
+}
+
 type broadcastRequest struct {
 	Title       string `json:"title" binding:"required"`
 	Body        string `json:"body" binding:"required"`

@@ -17,6 +17,8 @@ import coupons from './views/coupons.js';
 import audit from './views/audit.js';
 import notify from './views/notify.js';
 import settings from './views/settings.js';
+import late from './views/late.js';
+import tentqr from './views/tentqr.js';
 
 const ROUTES = {
   dashboard: { title: 'Dashboard', view: dashboard },
@@ -34,6 +36,8 @@ const ROUTES = {
   audit: { title: 'Audit Log', view: audit },
   notify: { title: 'Send Notification', view: notify },
   settings: { title: 'Settings', view: settings },
+  late: { title: 'Late Arrivals', view: late },
+  tentqr: { title: 'Tent QR Codes', view: tentqr },
 };
 
 const el = {
@@ -179,6 +183,8 @@ export async function refreshBadges() {
     const s = (res.data && res.data.stats) || {};
     setBadge('badge-passports', s.pending_passports);
     setBadge('badge-refunds', (s.pending_refunds || 0) + (s.failed_refunds || 0));
+    const late = await Admin.lateArrivals({ status: 'new' });
+    setBadge('badge-late', (late.data || []).length);
   } catch {
     /* badges are decorative — never block the UI on them */
   }
@@ -200,3 +206,8 @@ function setBadge(id, count) {
 if (!location.hash) location.hash = '#/dashboard';
 if (auth.isLoggedIn) showApp();
 else showLogin();
+
+// Sidebar badges (pending passports / refunds) stay live everywhere in the
+// console, not just on views that happen to refetch them — refreshBadges()
+// itself is a no-op while logged out.
+setInterval(refreshBadges, 30000);

@@ -21,7 +21,7 @@ const groqChatURL = "https://api.groq.com/openai/v1/chat/completions"
 
 // groqModel is a current Groq-hosted model. Kept as a var (not const) so it
 // can be swapped without touching call sites if Groq deprecates it.
-var groqModel = "llama-3.3-70b-versatile"
+var groqModel = "openai/gpt-oss-20b"
 
 const systemPrompt = `You are the in-app AI support assistant for One Tent, a capsule-tent booking app for Kumbh Mela pilgrims in Nashik, India.
 

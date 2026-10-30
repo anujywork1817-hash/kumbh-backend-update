@@ -2,6 +2,13 @@
 import { Admin } from '../api.js';
 import { esc, money, fmtDateTime, fmtMonth, statusBadge, spinner, empty } from '../ui.js';
 
+// New bookings, status changes, and refund/passport counts show up on their
+// own — quiet (no spinner flash) so it doesn't yank focus while someone's
+// reading the numbers. Self-terminating: app.js swaps view.innerHTML on
+// every route change but never tears down the previous view, so the
+// interval checks it's still attached before each tick.
+const AUTO_REFRESH_MS = 30000;
+
 export default {
   async render(view, actions) {
     view.innerHTML = spinner();
@@ -9,30 +16,57 @@ export default {
     const refresh = document.createElement('button');
     refresh.className = 'btn btn-ghost btn-sm';
     refresh.textContent = '↻ Refresh';
-    refresh.onclick = () => this.render(view, actions);
+    refresh.onclick = () => load(view, { quiet: false });
     actions.appendChild(refresh);
 
-    const res = await Admin.dashboard();
-    const data = res.data || {};
-    const s = data.stats || {};
-    const monthly = data.monthly_revenue || [];
-    const recent = data.recent_bookings || [];
+    await load(view, { quiet: false });
 
-    view.innerHTML = `
-      ${statCards(s)}
-
-      <div class="card">
-        <h3 class="card-title">Revenue — last 6 months</h3>
-        ${barChart(monthly)}
-      </div>
-
-      <div class="card">
-        <h3 class="card-title">Latest bookings</h3>
-        ${recentTable(recent)}
-      </div>
-    `;
+    const timer = setInterval(() => {
+      if (!document.body.contains(view)) {
+        clearInterval(timer);
+        return;
+      }
+      load(view, { quiet: true });
+    }, AUTO_REFRESH_MS);
   },
 };
+
+async function load(view, { quiet }) {
+  if (!quiet) view.innerHTML = spinner();
+
+  let res;
+  try {
+    res = await Admin.dashboard();
+  } catch (err) {
+    // A failed quiet poll leaves the last-good dashboard on screen; only a
+    // manual refresh or the initial load shows the error state.
+    if (!quiet) {
+      view.innerHTML = `<div class="card"><div class="empty" style="color:var(--red)">
+          <span class="empty-ico">⚠</span>${esc(err.message || 'Failed to load dashboard')}
+        </div></div>`;
+    }
+    return;
+  }
+
+  const data = res.data || {};
+  const s = data.stats || {};
+  const monthly = data.monthly_revenue || [];
+  const recent = data.recent_bookings || [];
+
+  view.innerHTML = `
+    ${statCards(s)}
+
+    <div class="card">
+      <h3 class="card-title">Revenue — last 6 months</h3>
+      ${barChart(monthly)}
+    </div>
+
+    <div class="card">
+      <h3 class="card-title">Latest bookings</h3>
+      ${recentTable(recent)}
+    </div>
+  `;
+}
 
 function statCards(s) {
   const needsAttention =

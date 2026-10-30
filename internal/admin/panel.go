@@ -15,6 +15,7 @@ import (
 	"github.com/kumbh/capsule-booking/internal/models"
 	"github.com/kumbh/capsule-booking/internal/notify"
 	"github.com/kumbh/capsule-booking/internal/refund"
+	"github.com/kumbh/capsule-booking/internal/stay"
 )
 
 // additionalGuest mirrors booking.AdditionalGuest — duplicated rather than
@@ -127,7 +128,7 @@ func GetBookingDetail(c *gin.Context) {
 		"guest": gin.H{
 			"id": userID, "name": guestName, "email": guestEmail, "phone": guestPhone,
 			"nationality": nationality, "country": country,
-			"passport_status": passportStatus, "passport_url": passportURL,
+			"passport_status": passportStatus, "passport_url": signedPassportURLPtr(passportURL),
 		},
 		"tent":              gin.H{"id": tentID, "number": tentNumber, "type": tentType, "location": tentLocation},
 		"additional_guests": additionalGuests,
@@ -210,7 +211,7 @@ func LookupByToken(c *gin.Context) {
 	var additionalGuests []additionalGuest
 	_ = json.Unmarshal(additionalGuestsRaw, &additionalGuests)
 
-	today := time.Now().Truncate(24 * time.Hour)
+	now := time.Now()
 	warnings := []string{}
 	if status != "confirmed" {
 		warnings = append(warnings, "Booking is "+status+", not confirmed")
@@ -218,11 +219,11 @@ func LookupByToken(c *gin.Context) {
 	if checkedInAt != nil {
 		warnings = append(warnings, "Guest is already checked in")
 	}
-	if checkIn.After(today.Add(24 * time.Hour)) {
-		warnings = append(warnings, "Check-in date is "+checkIn.Format("02 Jan 2006"))
+	if now.Before(stay.CheckInAt(checkIn)) {
+		warnings = append(warnings, "Early arrival - check-in opens "+checkIn.Format("02 Jan 2006")+" at "+stay.CheckInLabel)
 	}
-	if today.After(checkOut) {
-		warnings = append(warnings, "Check-out date has already passed")
+	if now.After(stay.CheckOutAt(checkOut)) {
+		warnings = append(warnings, "Check-out time ("+stay.CheckOutLabel+") has passed - guest is overstaying")
 	}
 	if passportStatus != "verified" {
 		warnings = append(warnings, "Passport is not verified ("+passportStatus+")")
@@ -230,7 +231,7 @@ func LookupByToken(c *gin.Context) {
 
 	c.JSON(http.StatusOK, models.APIResponse{Success: true, Data: gin.H{
 		"id": id, "booking_ref": bookingRef, "status": status,
-		"check_in": checkIn, "check_out": checkOut, "guests": guests,
+		"check_in": checkIn, "check_out": checkOut, "check_in_time": stay.CheckInClock, "check_out_time": stay.CheckOutClock, "guests": guests,
 		"checked_in_at": checkedInAt, "checked_out_at": checkedOutAt,
 		"guest":             gin.H{"name": guestName, "email": guestEmail, "passport_status": passportStatus},
 		"tent":              gin.H{"number": tentNumber, "location": tentLocation},
@@ -246,10 +247,11 @@ func CheckIn(c *gin.Context) {
 	id := c.Param("id")
 
 	var status, userID, bookingRef string
+	var checkInDate time.Time
 	var checkedInAt *time.Time
 	err := database.Pool.QueryRow(ctx,
-		`SELECT status, user_id, booking_ref, checked_in_at FROM bookings WHERE id=$1`, id,
-	).Scan(&status, &userID, &bookingRef, &checkedInAt)
+		`SELECT status, user_id, booking_ref, checked_in_at, check_in_date FROM bookings WHERE id=$1`, id,
+	).Scan(&status, &userID, &bookingRef, &checkedInAt, &checkInDate)
 	if err != nil {
 		c.JSON(http.StatusNotFound, models.APIResponse{Error: "booking not found"})
 		return
@@ -275,7 +277,11 @@ func CheckIn(c *gin.Context) {
 		"Welcome! You are checked in for booking "+bookingRef+". Enjoy your stay.",
 		"booking")
 
-	c.JSON(http.StatusOK, models.APIResponse{Success: true, Message: "Guest checked in"})
+	msg := "Guest checked in"
+	if time.Now().Before(stay.CheckInAt(checkInDate)) {
+		msg = "Guest checked in EARLY (before " + stay.CheckInLabel + " check-in time)"
+	}
+	c.JSON(http.StatusOK, models.APIResponse{Success: true, Message: msg})
 }
 
 // CheckOut closes out a stay and marks the booking completed.
@@ -303,7 +309,10 @@ func CheckOut(c *gin.Context) {
 	}
 
 	if _, err := database.Pool.Exec(ctx, `
-		UPDATE bookings SET checked_out_at=NOW(), status='completed', updated_at=NOW()
+		UPDATE bookings SET checked_out_at=NOW(), status='completed', updated_at=NOW(),
+			original_check_out_date = COALESCE(original_check_out_date, check_out_date),
+check_out_date = LEAST(check_out_date, GREATEST((NOW() AT TIME ZONE 'Asia/Kolkata')::date, check_in_date + 1)),
+nights = LEAST(check_out_date, GREATEST((NOW() AT TIME ZONE 'Asia/Kolkata')::date, check_in_date + 1)) - check_in_date
 		WHERE id=$1`, id); err != nil {
 		c.JSON(http.StatusInternalServerError, models.APIResponse{Error: "failed to check out"})
 		return
@@ -518,4 +527,20 @@ func bookingFilters(c *gin.Context) (string, []interface{}) {
 		return "", args
 	}
 	return " WHERE " + strings.Join(clauses, " AND "), args
+}
+
+// SetNoShowHold lets staff stop the auto no-show cancellation for a booking
+// (for example after the guest phoned). POST /admin/bookings/:id/hold  {"hold":true}
+func SetNoShowHold(c *gin.Context) {
+	var req struct {
+		Hold bool `json:"hold"`
+	}
+	_ = c.ShouldBindJSON(&req)
+	tag, err := database.Pool.Exec(context.Background(),
+		`UPDATE bookings SET noshow_hold=$2, updated_at=NOW() WHERE id=$1`, c.Param("id"), req.Hold)
+	if err != nil || tag.RowsAffected() == 0 {
+		c.JSON(http.StatusNotFound, models.APIResponse{Error: "booking not found"})
+		return
+	}
+	c.JSON(http.StatusOK, models.APIResponse{Success: true, Message: "hold updated"})
 }

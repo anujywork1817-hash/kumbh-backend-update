@@ -151,7 +151,7 @@ func (s *Service) QuoteBooking(ctx context.Context, bookingID string, checkIn ti
 			paid = 0
 		}
 	}
-	return Evaluate(paid, checkIn, time.Now()), pay, nil
+	return Evaluate(paid, CheckInAt(checkIn), time.Now()), pay, nil
 }
 
 // ─── Recording ────────────────────────────────────────────────────────────────

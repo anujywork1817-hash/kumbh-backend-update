@@ -35,8 +35,30 @@ export default {
 
     wireToolbar(view);
     await load(view);
+    startAutoRefresh(view);
   },
 };
+
+// ── Auto-refresh ─────────────────────────────────────────────────────────────
+// New bookings (and status changes on existing ones) show up on their own so
+// staff don't have to remember to hit reload. Quiet — no spinner, table just
+// updates in place — and self-terminating once this view is navigated away
+// from (app.js swaps el.view's contents on every route change but never
+// tears down the previous view, so the interval has to check for itself).
+const AUTO_REFRESH_MS = 20000;
+
+function startAutoRefresh(view) {
+  const timer = setInterval(() => {
+    if (!document.body.contains(view)) {
+      clearInterval(timer);
+      return;
+    }
+    // Skip a tick while a detail modal is open — reloading the table under
+    // an open modal is jarring and the modal has its own data anyway.
+    if (document.querySelector('.modal-backdrop')) return;
+    load(view, { quiet: true });
+  }, AUTO_REFRESH_MS);
+}
 
 function filters() {
   return {
@@ -112,15 +134,17 @@ function wireToolbar(view) {
   });
 }
 
-async function load(view) {
+async function load(view, { quiet = false } = {}) {
   const body = view.querySelector('#bookings-body');
-  body.innerHTML = spinner();
+  if (!quiet) body.innerHTML = spinner();
 
   let res;
   try {
     res = await Admin.bookings({ ...filters(), page: state.page, limit: 25 });
   } catch (err) {
-    body.innerHTML = errorBox(err.message || 'Failed to load bookings');
+    // A quiet background poll that fails shouldn't blank out a table the
+    // admin is actively looking at — just try again next tick.
+    if (!quiet) body.innerHTML = errorBox(err.message || 'Failed to load bookings');
     return;
   }
 

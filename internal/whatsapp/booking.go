@@ -105,6 +105,6 @@ func bookingText(m BookingMessage) string {
 			text += fmt.Sprintf("• %s — %s\n", g.Name, g.Phone)
 		}
 	}
-	text += "\nYour check-in QR code is coming up next. We look forward to your visit! 🙏"
+	text += "\nWhen you arrive, open the One Tent app, go to your booking and tap *Scan Tent QR to Check In*, then scan the QR code fixed at your tent. Check-in is at 11:00 AM. We look forward to your visit! 🙏"
 	return text
 }

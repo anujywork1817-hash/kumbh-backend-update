@@ -7,6 +7,8 @@ import (
 	"net/url"
 	"os"
 	"os/signal"
+	"slices"
+	"strings"
 	"syscall"
 	"time"
 
@@ -16,11 +18,13 @@ import (
 	"github.com/kumbh/capsule-booking/internal/audit"
 	"github.com/kumbh/capsule-booking/internal/auth"
 	"github.com/kumbh/capsule-booking/internal/booking"
+	"github.com/kumbh/capsule-booking/internal/checkinreminder"
 	"github.com/kumbh/capsule-booking/internal/config"
 	"github.com/kumbh/capsule-booking/internal/coupons"
 	"github.com/kumbh/capsule-booking/internal/database"
 	"github.com/kumbh/capsule-booking/internal/events"
 	"github.com/kumbh/capsule-booking/internal/expenses"
+	"github.com/kumbh/capsule-booking/internal/latearrival"
 	"github.com/kumbh/capsule-booking/internal/mailer"
 	"github.com/kumbh/capsule-booking/internal/middleware"
 	"github.com/kumbh/capsule-booking/internal/news"
@@ -30,10 +34,26 @@ import (
 	"github.com/kumbh/capsule-booking/internal/refund"
 	"github.com/kumbh/capsule-booking/internal/review"
 	"github.com/kumbh/capsule-booking/internal/settings"
+	"github.com/kumbh/capsule-booking/internal/stay"
+	"github.com/kumbh/capsule-booking/internal/stayclose"
 	"github.com/kumbh/capsule-booking/internal/support"
 	"github.com/kumbh/capsule-booking/internal/upload"
 	"github.com/kumbh/capsule-booking/internal/whatsapp"
 )
+
+// blockPassportsFS wraps a static http.FileSystem and refuses to open
+// anything under a "passports" path segment, so r.StaticFS("/uploads", ...)
+// can keep serving everything else in ./uploads (tent photos, etc.) while
+// passport/ID files stay reachable only through the signed
+// GET /api/v1/passport/file/:filename route.
+type blockPassportsFS struct{ http.FileSystem }
+
+func (fs blockPassportsFS) Open(name string) (http.File, error) {
+	if slices.Contains(strings.Split(name, "/"), "passports") {
+		return nil, os.ErrNotExist
+	}
+	return fs.FileSystem.Open(name)
+}
 
 // isLocalhostOrigin reports whether an Origin header points at the local
 // machine on any port — used to keep local development frictionless without
@@ -81,6 +101,33 @@ func main() {
 	newsHandler := news.NewHandler(database.Pool)
 	eventsHandler := events.NewHandler(database.Pool)
 	eventsHandler.StartReminderSweeper(context.Background())
+	reminderSvc := checkinreminder.New(database.Pool, waClient)
+	reminderSvc.Mail = func(to, subject, heading, body string) error {
+		return m.Send(to, subject, "checkin_reminder.html", mailer.CheckinReminderEmailData{
+			Heading:     heading,
+			Body:        body,
+			CheckInTime: stay.CheckInLabel,
+		})
+	}
+	reminderSvc.Start(context.Background())
+	stayclose.Start(context.Background(), database.Pool)
+	lateSvc := latearrival.New(database.Pool)
+	lateSvc.Mail = reminderSvc.Mail
+	latearrival.StartRetention(context.Background(), database.Pool)
+	mailer.SetContactProvider(func() (string, string) {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		var email, whatsapp, phone string
+		_ = database.Pool.QueryRow(ctx, `
+SELECT COALESCE((SELECT value FROM app_settings WHERE key = 'support_email'), ''),
+       COALESCE((SELECT value FROM app_settings WHERE key = 'whatsapp_number'), ''),
+       COALESCE((SELECT value FROM app_settings WHERE key = 'support_phone'), '')`).
+			Scan(&email, &whatsapp, &phone)
+		if strings.TrimSpace(whatsapp) != "" {
+			phone = whatsapp
+		}
+		return strings.TrimSpace(email), strings.TrimSpace(phone)
+	})
 	offersHandler := offers.NewHandler(database.Pool)
 	couponsHandler := coupons.NewHandler(database.Pool)
 	auditHandler := audit.NewHandler(database.Pool)
@@ -97,6 +144,7 @@ func main() {
 	// random one on every run.
 	allowedOrigins := []string{
 		"https://dac5sq4jtt2j7.cloudfront.net",
+		"https://dfydr5zfpohrv.cloudfront.net",
 		// Add other production origins here, e.g. a custom domain later.
 	}
 	isDev := os.Getenv("APP_ENV") != "production"
@@ -120,8 +168,14 @@ func main() {
 		MaxAge:           12 * time.Hour,
 	}))
 
-	// ── Serve uploaded passport files statically ──────────────────────────
-	r.Static("/uploads", "./uploads")
+	// ── Serve uploaded files statically — EXCEPT passports ─────────────────
+	// Passport/ID photos are PII (name, DOB, document number, a face photo)
+	// and used to be reachable by anyone who found or guessed a URL under
+	// this mount. blockPassportsFS refuses to open anything whose path
+	// contains "passports" regardless of where on disk it actually lives, so
+	// the only way to reach one is the signed, short-lived
+	// GET /api/v1/passport/file/:filename route registered below.
+	r.StaticFS("/uploads", blockPassportsFS{http.Dir("./uploads")})
 
 	// ── Admin panel (static SPA, hash-routed) ─────────────────────────────
 	// Served from the API origin so it needs no CORS entry of its own.
@@ -183,8 +237,12 @@ func main() {
 		// Email verification
 		guest.POST("/auth/verify-email", auth.VerifyEmail)
 		guest.POST("/auth/resend-verification", auth.ResendVerification)
+		guest.PATCH("/auth/update-email", auth.UpdateEmail)
 
-		// Passport upload — Step 3 ✅
+		// Passport upload — Step 3 ✅. Files live in a private S3 bucket;
+		// passport_url in every API response is a short-lived presigned S3
+		// URL minted fresh on each read (see internal/upload/signing.go),
+		// not a route this backend serves itself.
 		guest.POST("/passport/upload", uploadHandler.UploadPassport)
 		guest.GET("/passport/status", uploadHandler.GetPassportStatus)
 
@@ -193,9 +251,12 @@ func main() {
 		guest.GET("/bookings/my", bookingHandler.MyBookings)
 		guest.GET("/bookings/:id", bookingHandler.GetBooking)
 		guest.GET("/bookings/:id/qr", bookingHandler.GetQRCode) // Step 4 ✅
-		guest.PATCH("/bookings/:id/cancel", bookingHandler.CancelBooking)
+		guest.POST("/bookings/:id/self-checkin", bookingHandler.SelfCheckIn)
+		guest.PATCH("/bookings/:id/cancel", bookingHandler.BlockCancelAfterCheckin, bookingHandler.CancelBooking)
+		guest.POST("/bookings/:id/late-notice", lateSvc.Create)
 		guest.POST("/bookings/:id/review", reviewHandler.Create)
 		guest.GET("/bookings/:id/review", reviewHandler.GetForBooking)
+		guest.GET("/tents/:id/my-review-booking", reviewHandler.MyReviewableBooking)
 
 		// AI support chat (Groq) — authenticated so an anonymous caller
 		// can't run up the API bill.
@@ -225,6 +286,7 @@ func main() {
 		guest.POST("/notifications/token", notifyHandler.SaveToken)
 		guest.GET("/notifications", notifyHandler.GetNotifications)
 		guest.PATCH("/notifications/read-all", notifyHandler.MarkAllRead)
+		guest.PATCH("/notifications/:id/read", notifyHandler.MarkRead)
 	}
 
 	// ── Admin routes ──────────────────────────────────────────────────────
@@ -253,6 +315,7 @@ func main() {
 		adminRoutes.POST("/tents", admin.CreateTent)
 		adminRoutes.PUT("/tents/:id", admin.UpdateTent)
 		adminRoutes.PATCH("/tents/:id/toggle", admin.ToggleTentStatus)
+		adminRoutes.GET("/tents/:id/checkin-qr", admin.GetTentCheckinQR)
 		adminRoutes.DELETE("/tents/:id", admin.DeleteTent)
 
 		adminRoutes.GET("/news", newsHandler.ListAll)
@@ -281,10 +344,15 @@ func main() {
 		adminRoutes.PATCH("/bookings/:id/status", admin.UpdateBookingStatus)
 		adminRoutes.PATCH("/bookings/:id/notes", admin.UpdateBookingNotes)
 		adminRoutes.POST("/bookings/:id/checkin", admin.CheckIn)
+		adminRoutes.POST("/bookings/:id/hold", admin.SetNoShowHold)
 		adminRoutes.POST("/bookings/:id/checkout", admin.CheckOut)
 
 		// QR desk check-in: scan → look up → confirm → check in
 		adminRoutes.GET("/checkin", admin.LookupByToken)
+		adminRoutes.GET("/late-arrivals", lateSvc.AdminList)
+		adminRoutes.GET("/tent-checkin-qrs", admin.ListTentCheckinQRs)
+		adminRoutes.POST("/late-arrivals/:id/ack", lateSvc.AdminAck)
+		adminRoutes.POST("/checkin-reminders/run", reminderSvc.RunNowHandler)
 
 		adminRoutes.GET("/users", admin.ListAllUsers)
 		adminRoutes.PATCH("/users/:id/passport", admin.ReviewPassport)

@@ -14,11 +14,24 @@ import (
 	"github.com/kumbh/capsule-booking/internal/models"
 	"github.com/kumbh/capsule-booking/internal/notify"
 	"github.com/kumbh/capsule-booking/internal/refund"
+	"github.com/kumbh/capsule-booking/internal/upload"
 )
 
 // Refunds is injected from main so an admin-side cancellation returns the
 // guest's money instead of silently stranding it.
 var Refunds *refund.Service
+
+// signedPassportURLPtr signs whatever's in the passport_url column (see
+// upload.SignedPassportURL) so the admin console never receives — and thus
+// can never leak in a log, a screenshot, or a shared link — the old
+// permanent, unauthenticated /uploads/passports/... path.
+func signedPassportURLPtr(raw *string) *string {
+	if raw == nil || *raw == "" {
+		return nil
+	}
+	signed := upload.SignedPassportURL(*raw)
+	return &signed
+}
 
 // ─── Dashboard ────────────────────────────────────────────────────────────────
 
@@ -540,7 +553,7 @@ func ListAllUsers(c *gin.Context) {
 			"id": id, "name": name, "email": email, "phone": phone, "role": role,
 			"nationality": nationality, "country": country,
 			"is_verified": isVerified, "created_at": createdAt,
-			"passport_status": passportStatus, "passport_url": passportURL,
+			"passport_status": passportStatus, "passport_url": signedPassportURLPtr(passportURL),
 			"passport_verified_at": verifiedAt, "passport_reject_note": rejectNote,
 			"booking_count": bookingCount, "total_spent": totalSpent,
 		})

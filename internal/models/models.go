@@ -33,9 +33,9 @@ type User struct {
 type TentType string
 
 const (
-	TentTypeSingle TentType = "single"
-	TentTypeDouble TentType = "double"
-	TentTypeLuxury TentType = "luxury"
+	TentTypeRegular TentType = "regular"
+	TentTypePremium TentType = "premium"
+	TentTypeDeluxe  TentType = "deluxe"
 )
 
 type Tent struct {

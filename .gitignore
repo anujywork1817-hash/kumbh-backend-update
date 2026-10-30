@@ -11,3 +11,7 @@ deploy*.zip
 # Build artifacts
 /bin/
 *.exe
+
+*.bak*
+docker-compose.override.yml
+.vscode/

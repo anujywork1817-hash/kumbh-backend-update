@@ -5,7 +5,7 @@ import {
   toastOk, toastErr, modal, confirmDialog,
 } from '../ui.js';
 
-const TYPES = ['single', 'double', 'luxury'];
+const TYPES = ['regular', 'premium', 'deluxe'];
 
 export default {
   async render(view, actions) {
@@ -121,7 +121,7 @@ function rowHTML(t) {
 function openForm(tent, view) {
   const isEdit = !!tent;
   const t = tent || {
-    tent_number: '', type: 'single', capacity: 1, price_per_day: '',
+    tent_number: '', type: 'regular', capacity: 1, price_per_day: '',
     location: '', amenities: [], image_urls: [], description: '',
   };
 

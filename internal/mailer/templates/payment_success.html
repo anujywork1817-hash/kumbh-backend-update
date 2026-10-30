@@ -40,7 +40,7 @@
     <div class="body">
       <span class="badge">💳 Payment Successful</span>
       <h2>Thank you for your booking, {{.GuestName}}!</h2>
-      <p>We have received your payment and your tent is <strong>confirmed</strong>. Please show this email (or the QR code below) at check-in.</p>
+      <p>We have received your payment and your tent is <strong>confirmed</strong>. Please keep this email for your records.</p>
 
       <div class="detail-box">
         <table>
@@ -70,15 +70,16 @@
       </div>
       {{end}}
 
-      {{if .QRDataURI}}
-      <div class="qr-box">
-        <img src="{{.QRDataURI}}" alt="Booking QR code" />
-        <p>Show this QR code at the check-in desk for a quick, contactless entry.</p>
+      <div class="detail-box">
+        <strong>How to check in</strong><br/>
+        When you arrive, open the One Tent app, go to your booking and tap <strong>Scan Tent QR to Check In</strong>, then scan the QR code fixed at your tent. Check-in is at 11:00 AM.
       </div>
-      {{end}}
 
       <p>📍 <strong>Location:</strong> Nashik, Maharashtra, India. Our team will share exact directions 48 hours before your check-in.</p>
-      <p>For any assistance, email us at jayashriinfotechpvtltd@gmail.com or WhatsApp us at +91 96994 88429.</p>
+      <p>For any assistance, contact us:
+        {{if .SupportEmail}}<br/>Email: {{.SupportEmail}}{{end}}
+        {{if .SupportPhone}}<br/>Phone / WhatsApp: {{.SupportPhone}}{{end}}
+        {{if not .SupportEmail}}{{if not .SupportPhone}}<br/>Please reply to this email.{{end}}{{end}}</p>
       <p>We look forward to your visit! 🙏</p>
     </div>
     <div class="footer">

@@ -66,6 +66,7 @@ var schemaChecks = []schemaCheck{
 	{"005_admin_panel.sql", "bookings", "checked_in_at", "admin bookings list and QR check-in"},
 	{"005_admin_panel.sql", "users", "passport_reject_note", "admin passport review"},
 	{"018_booking_groups.sql", "bookings", "group_id", "multi-room bookings (Rooms & Guests)"},
+	{"025_child_charges.sql", "bookings", "children_under5", "viewing/creating any booking"},
 }
 
 // VerifySchema warns about migrations the running binary needs but the database

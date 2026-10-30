@@ -54,6 +54,8 @@ type PaymentEmailData struct {
 	// AdditionalGuests is empty for a solo booking, in which case the
 	// template hides the "Other Guests" section entirely.
 	AdditionalGuests []GuestInfo
+	SupportEmail     string
+	SupportPhone     string
 }
 
 // CancellationEmailData is used in cancellation.html
@@ -92,4 +94,11 @@ type PasswordResetEmailData struct {
 type EmailVerificationData struct {
 	GuestName string
 	Code      string
+}
+
+// CheckinReminderEmailData is used in checkin_reminder.html
+type CheckinReminderEmailData struct {
+	Heading     string
+	Body        string
+	CheckInTime string
 }

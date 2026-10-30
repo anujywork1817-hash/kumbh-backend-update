@@ -18,6 +18,7 @@ import (
 	"github.com/kumbh/capsule-booking/internal/database"
 	"github.com/kumbh/capsule-booking/internal/mailer"
 	"github.com/kumbh/capsule-booking/internal/models"
+	"github.com/kumbh/capsule-booking/internal/upload"
 	"golang.org/x/crypto/bcrypt"
 )
 
@@ -27,6 +28,17 @@ var Mail *mailer.Mailer
 // ── Helpers ───────────────────────────────────────────────────────────────
 
 func db() *pgxpool.Pool { return database.Pool }
+
+// signedPassportURLPtr signs whatever's in the passport_url column (see
+// upload.SignedPassportURL) so a guest's own profile response never carries
+// the old permanent, unauthenticated /uploads/passports/... path either.
+func signedPassportURLPtr(raw *string) *string {
+	if raw == nil || *raw == "" {
+		return nil
+	}
+	signed := upload.SignedPassportURL(*raw)
+	return &signed
+}
 
 func randomToken() (string, error) {
 	b := make([]byte, 32)
@@ -341,7 +353,7 @@ func Me(c *gin.Context) {
 			"nationality":       user.Nationality,
 			"country":           user.Country,
 			"passport_no":       user.PassportNo,
-			"passport_url":      passportURL,
+			"passport_url":      signedPassportURLPtr(passportURL),
 			"passport_status":   passportStatus,
 			"profile_image_url": profileImageURL,
 			"email_verified":    emailVerified,
@@ -485,7 +497,7 @@ func updateNamePhone(c *gin.Context, userID, name, phone string, profileImageURL
 			"nationality":       user.Nationality,
 			"country":           user.Country,
 			"passport_no":       user.PassportNo,
-			"passport_url":      passportURL,
+			"passport_url":      signedPassportURLPtr(passportURL),
 			"passport_status":   passportStatus,
 			"profile_image_url": imgURL,
 		},
@@ -673,5 +685,74 @@ func ResendVerification(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{
 		"success": true,
 		"message": "Verification code sent.",
+	})
+}
+
+type UpdateEmailRequest struct {
+	Email string `json:"email" binding:"required,email"`
+}
+
+// UpdateEmail — PATCH /api/v1/auth/update-email (authenticated)
+//
+// Lets a guest who mistyped their email at signup correct it before they've
+// verified it — there's otherwise no way to fix a typo'd address short of
+// abandoning the account, since the verification code was mailed to the
+// wrong inbox. Deliberately refuses once the account is already verified:
+// changing a *confirmed* address is a different, more sensitive operation
+// (should re-verify the new address, notify the old one, etc.) that this
+// endpoint doesn't attempt.
+func UpdateEmail(c *gin.Context) {
+	userID := c.GetString("user_id")
+
+	var req UpdateEmailRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"success": false, "error": "Enter a valid email address"})
+		return
+	}
+	newEmail := strings.ToLower(strings.TrimSpace(req.Email))
+
+	var name string
+	var verified bool
+	err := db().QueryRow(context.Background(),
+		`SELECT name, email_verified FROM users WHERE id = $1`, userID,
+	).Scan(&name, &verified)
+	if err != nil {
+		c.JSON(http.StatusNotFound, gin.H{"success": false, "error": "User not found"})
+		return
+	}
+	if verified {
+		c.JSON(http.StatusBadRequest, gin.H{
+			"success": false,
+			"error":   "Your email is already verified and can't be changed here",
+		})
+		return
+	}
+
+	var existingID string
+	err = db().QueryRow(context.Background(),
+		`SELECT id FROM users WHERE LOWER(email) = $1 AND id != $2`, newEmail, userID,
+	).Scan(&existingID)
+	if err == nil {
+		c.JSON(http.StatusConflict, gin.H{"success": false, "error": "That email is already registered"})
+		return
+	}
+
+	if _, err := db().Exec(context.Background(),
+		`UPDATE users SET email = $1, updated_at = NOW() WHERE id = $2`, newEmail, userID,
+	); err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"success": false, "error": "Failed to update email"})
+		return
+	}
+
+	// The old address's codes are now for an email nobody will check —
+	// clear them out and mail a fresh one to the corrected address.
+	db().Exec(context.Background(),
+		`DELETE FROM email_verification_codes WHERE user_id = $1`, userID)
+	sendVerificationEmail(userID, name, newEmail)
+
+	c.JSON(http.StatusOK, gin.H{
+		"success": true,
+		"message": "Email updated. A new verification code has been sent.",
+		"data":    gin.H{"email": newEmail},
 	})
 }

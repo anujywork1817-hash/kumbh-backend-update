@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"net/http"
 	"strings"
 	"time"
@@ -18,6 +19,7 @@ import (
 	"github.com/kumbh/capsule-booking/internal/mailer"
 	"github.com/kumbh/capsule-booking/internal/notify"
 	"github.com/kumbh/capsule-booking/internal/refund"
+	"github.com/kumbh/capsule-booking/internal/stay"
 )
 
 type Handler struct {
@@ -61,6 +63,22 @@ func (h *Handler) StartExpirySweeper(ctx context.Context) {
 				return
 			case <-ticker.C:
 				h.sendPaymentReminders(ctx)
+				h.runNoShowSweep(ctx)
+
+				// Auto-complete stays whose 11:00 AM IST check-out time has passed,
+				// for guests who checked in but were never checked out at the desk.
+				if ct, cerr := h.db.Exec(ctx, `
+UPDATE bookings
+SET status = 'completed', updated_at = NOW()
+WHERE status = 'confirmed'
+  AND checked_in_at IS NOT NULL
+  AND checked_out_at IS NULL
+  AND (check_out_date + TIME '11:00') AT TIME ZONE 'Asia/Kolkata' <= NOW()
+`); cerr != nil {
+					fmt.Printf("Auto check-out sweep failed: %v\n", cerr)
+				} else if n := ct.RowsAffected(); n > 0 {
+					fmt.Printf("Auto check-out sweep: completed %d stay(s)\n", n)
+				}
 
 				tag, err := h.db.Exec(ctx, `
                     UPDATE bookings
@@ -143,6 +161,8 @@ type Booking struct {
 	TentID       uuid.UUID `json:"tent_id"`
 	CheckInDate  time.Time `json:"check_in_date"`
 	CheckOutDate time.Time `json:"check_out_date"`
+	CheckInTime  string    `json:"check_in_time"`
+	CheckOutTime string    `json:"check_out_time"`
 	Nights       int       `json:"nights"`
 	Guests       int       `json:"guests"`
 	BaseAmount   float64   `json:"base_amount"`
@@ -168,9 +188,10 @@ type Booking struct {
 	// Children traveling with the party — see childFeePerHead. Only the
 	// primary (first) room in a multi-room booking carries the fee; the
 	// counts themselves are informational on every room.
-	ChildrenUnder5 int     `json:"children_under5"`
-	ChildrenAbove5 int     `json:"children_above5"`
-	ChildFee       float64 `json:"child_fee"`
+	ChildrenUnder5 int        `json:"children_under5"`
+	ChildrenAbove5 int        `json:"children_above5"`
+	ChildFee       float64    `json:"child_fee"`
+	CheckedInAt    *time.Time `json:"checked_in_at,omitempty"`
 
 	// Set only when this booking was created as part of a multi-room
 	// "Rooms & Guests" checkout (room_count > 1) — see migration 018. All
@@ -487,6 +508,15 @@ func (h *Handler) CreateBooking(c *gin.Context) {
 		return
 	}
 
+	// Check-in is fixed at 11:00 AM IST, so a booking for today is only
+	// allowed until then; anything earlier is rejected outright.
+	nowIST := time.Now().In(stay.IST)
+	todayIST := time.Date(nowIST.Year(), nowIST.Month(), nowIST.Day(), 0, 0, 0, 0, time.UTC)
+	if checkIn.Before(todayIST) {
+		c.JSON(http.StatusBadRequest, gin.H{"success": false, "error": "That check-in date has already passed. Please choose today or a later date."})
+		return
+	}
+
 	additionalGuests, guestErr := validateAdditionalGuests(req.AdditionalGuests, req.Guests)
 	if guestErr != "" {
 		c.JSON(http.StatusBadRequest, gin.H{"success": false, "error": guestErr})
@@ -641,6 +671,15 @@ func (h *Handler) CreateBooking(c *gin.Context) {
 	}
 	defer tx.Rollback(ctx)
 
+	// Capped at 2 each, mirroring the app's stepper limit — enforced here too
+	// so a client that skips the app UI can't add more.
+	if req.ChildrenUnder5 > 2 {
+		req.ChildrenUnder5 = 2
+	}
+	if req.ChildrenAbove5 > 2 {
+		req.ChildrenAbove5 = 2
+	}
+
 	// Child fee is untaxed and charged once for the whole party — attached
 	// only to the primary (first) room's total below, not split or
 	// duplicated across rooms in a multi-room booking.
@@ -724,6 +763,8 @@ func (h *Handler) CreateBooking(c *gin.Context) {
 			return
 		}
 		_ = json.Unmarshal(additionalGuestsRaw, &b.AdditionalGuests)
+		b.CheckInTime = stay.CheckInClock
+		b.CheckOutTime = stay.CheckOutClock
 		bookings = append(bookings, b)
 	}
 
@@ -770,8 +811,8 @@ func (h *Handler) CreateBooking(c *gin.Context) {
 				BookingRef:  b.BookingRef,
 				TentName:    allocated[i].TentNumber,
 				TentType:    allocated[i].Type,
-				CheckIn:     b.CheckInDate.Format("02 Jan 2006"),
-				CheckOut:    b.CheckOutDate.Format("02 Jan 2006"),
+				CheckIn:     b.CheckInDate.Format("02 Jan 2006") + ", " + stay.CheckInLabel,
+				CheckOut:    b.CheckOutDate.Format("02 Jan 2006") + ", " + stay.CheckOutLabel,
 				Nights:      b.Nights,
 				BaseAmount:  b.BaseAmount,
 				CGSTAmount:  b.CGSTAmount,
@@ -793,15 +834,23 @@ func (h *Handler) CreateBooking(c *gin.Context) {
 
 func (h *Handler) MyBookings(c *gin.Context) {
 	userID := c.GetString("user_id")
-	rows, err := h.db.Query(context.Background(), `
+	// Bounded, request-scoped context: this is the app's most frequently
+	// polled endpoint (the app checks it on a timer), so if the connection
+	// pool is ever under pressure this fails fast with a normal error
+	// instead of blocking the request indefinitely — context.Background()
+	// has no deadline and doesn't cancel when the caller disconnects.
+	ctx, cancel := context.WithTimeout(c.Request.Context(), 8*time.Second)
+	defer cancel()
+	rows, err := h.db.Query(ctx, `
         SELECT id, booking_ref, user_id, tent_id, check_in_date, check_out_date,
                nights, guests, base_amount, cgst_amount, sgst_amount, gst_rate, total_amount,
                display_currency, exchange_rate, foreign_amount,
                status, special_request, COALESCE(qr_token,''), additional_guests, created_at,
-               children_under5, children_above5, child_fee
+               children_under5, children_above5, child_fee, checked_in_at
         FROM bookings WHERE user_id = $1 ORDER BY created_at DESC
     `, userID)
 	if err != nil {
+		log.Printf("MyBookings query failed for user %s: %v", userID, err)
 		c.JSON(http.StatusInternalServerError, gin.H{"success": false, "error": "Failed to fetch bookings"})
 		return
 	}
@@ -816,10 +865,12 @@ func (h *Handler) MyBookings(c *gin.Context) {
 			&b.DisplayCurrency, &b.ExchangeRate, &b.ForeignAmount,
 			&b.Status, &b.SpecialRequest, &b.QRToken,
 			&additionalGuestsRaw, &b.CreatedAt,
-			&b.ChildrenUnder5, &b.ChildrenAbove5, &b.ChildFee); err != nil {
+			&b.ChildrenUnder5, &b.ChildrenAbove5, &b.ChildFee, &b.CheckedInAt); err != nil {
 			continue
 		}
 		_ = json.Unmarshal(additionalGuestsRaw, &b.AdditionalGuests)
+		b.CheckInTime = stay.CheckInClock
+		b.CheckOutTime = stay.CheckOutClock
 		bookings = append(bookings, b)
 	}
 	if bookings == nil {
@@ -838,7 +889,7 @@ func (h *Handler) GetBooking(c *gin.Context) {
                nights, guests, base_amount, cgst_amount, sgst_amount, gst_rate, total_amount,
                display_currency, exchange_rate, foreign_amount,
                status, special_request, COALESCE(qr_token,''), additional_guests, created_at,
-               children_under5, children_above5, child_fee
+               children_under5, children_above5, child_fee, checked_in_at
         FROM bookings WHERE id = $1 AND user_id = $2
     `, id, userID).Scan(&b.ID, &b.BookingRef, &b.UserID, &b.TentID,
 		&b.CheckInDate, &b.CheckOutDate, &b.Nights, &b.Guests,
@@ -846,12 +897,14 @@ func (h *Handler) GetBooking(c *gin.Context) {
 		&b.DisplayCurrency, &b.ExchangeRate, &b.ForeignAmount,
 		&b.Status, &b.SpecialRequest, &b.QRToken,
 		&additionalGuestsRaw, &b.CreatedAt,
-		&b.ChildrenUnder5, &b.ChildrenAbove5, &b.ChildFee)
+		&b.ChildrenUnder5, &b.ChildrenAbove5, &b.ChildFee, &b.CheckedInAt)
 	if err != nil {
 		c.JSON(http.StatusNotFound, gin.H{"success": false, "error": "Booking not found"})
 		return
 	}
 	_ = json.Unmarshal(additionalGuestsRaw, &b.AdditionalGuests)
+	b.CheckInTime = stay.CheckInClock
+	b.CheckOutTime = stay.CheckOutClock
 	c.JSON(http.StatusOK, gin.H{"success": true, "data": b})
 }
 
@@ -966,7 +1019,7 @@ func (h *Handler) CancelBooking(c *gin.Context) {
 			paidAmount = 0
 		}
 	}
-	quote := refund.Evaluate(paidAmount, checkIn, time.Now())
+	quote := refund.Evaluate(paidAmount, stay.CheckInAt(checkIn), time.Now())
 
 	var refundID string
 	if pay != nil && quote.Eligible {
@@ -1044,8 +1097,8 @@ func (h *Handler) CancelBooking(c *gin.Context) {
 			GuestName:  guestName,
 			BookingRef: bookingRef,
 			TentName:   tentNumber,
-			CheckIn:    checkIn.Format("02 Jan 2006"),
-			CheckOut:   checkOut.Format("02 Jan 2006"),
+			CheckIn:    checkIn.Format("02 Jan 2006") + ", " + stay.CheckInLabel,
+			CheckOut:   checkOut.Format("02 Jan 2006") + ", " + stay.CheckOutLabel,
 		}
 		if err := h.mailer.SendCancellation(guestEmail, emailData); err != nil {
 			fmt.Printf("Cancellation email failed for %s: %v\n", guestEmail, err)

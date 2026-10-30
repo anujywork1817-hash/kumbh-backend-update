@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"net/http"
-	"os"
 	"path/filepath"
 	"strings"
 	"time"
@@ -21,7 +20,11 @@ func NewHandler(db *pgxpool.Pool) *Handler {
 	return &Handler{db: db}
 }
 
-// UploadPassport handles passport/ID image upload for a user
+// UploadPassport handles passport/ID image upload for a user. Stored in a
+// private S3 bucket (kumbh-passports-prod by default), never on local disk —
+// Elastic Beanstalk's Go platform recreates the app directory from the
+// source bundle on every deploy, so anything written to local disk instead
+// of persistent storage was silently lost the next time the app shipped.
 func (h *Handler) UploadPassport(c *gin.Context) {
 	userID := c.GetString("user_id")
 
@@ -46,28 +49,16 @@ func (h *Handler) UploadPassport(c *gin.Context) {
 		return
 	}
 
-	// Create uploads directory if not exists
-	uploadDir := "uploads/passports"
-	if err := os.MkdirAll(uploadDir, 0755); err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"success": false, "error": "Failed to create upload directory"})
-		return
-	}
-
-	// Generate unique filename
+	// Generate a unique object name, then upload to the private bucket under
+	// "passports/<filename>" — that key (not a URL) is what's stored in the
+	// DB; SignedPassportURL() mints a fresh presigned S3 URL from it on
+	// every read instead of a permanent public path.
 	filename := fmt.Sprintf("%s_%d%s", userID, time.Now().UnixNano(), ext)
-	savePath := filepath.Join(uploadDir, filename)
-
-	// Save file
-	if err := c.SaveUploadedFile(header, savePath); err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"success": false, "error": "Failed to save file"})
+	key, err := putPassportObject(context.Background(), filename, file, passportContentType(ext))
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"success": false, "error": "Failed to upload file"})
 		return
 	}
-
-	// Store a host-relative path. An absolute URL baked in at upload time is
-	// wrong for every other caller: the phone, the admin console on another
-	// host, and any future domain change. Clients resolve this against the API
-	// origin they are already using.
-	passportURL := fmt.Sprintf("/uploads/passports/%s", filename)
 
 	// Re-uploading clears the previous review, so a rejected guest who sends a
 	// better photo goes back into the queue instead of staying rejected.
@@ -80,7 +71,7 @@ func (h *Handler) UploadPassport(c *gin.Context) {
 		    is_verified = FALSE,
 		    updated_at = NOW()
 		WHERE id = $2
-	`, passportURL, userID)
+	`, key, userID)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"success": false, "error": "Failed to update user record"})
 		return
@@ -90,7 +81,7 @@ func (h *Handler) UploadPassport(c *gin.Context) {
 		"success": true,
 		"message": "Passport uploaded successfully. It will be verified within 24 hours.",
 		"data": gin.H{
-			"passport_url":    passportURL,
+			"passport_url":    SignedPassportURL(key),
 			"passport_status": "uploaded",
 		},
 	})
@@ -116,10 +107,19 @@ func (h *Handler) GetPassportStatus(c *gin.Context) {
 		return
 	}
 
+	// A pre-migration row (local-disk path, file now gone after a redeploy)
+	// signs to "" — surface it as "none" with a nudge to re-upload rather
+	// than a status that claims a photo exists when it doesn't anymore.
+	signed := signedFromStored(passportURL)
+	if signed == nil && passportURL != nil && *passportURL != "" && passportStatus != "verified" {
+		passportStatus = "none"
+		rejectNote = ""
+	}
+
 	c.JSON(http.StatusOK, gin.H{
 		"success": true,
 		"data": gin.H{
-			"passport_url":         normalizeUploadPath(passportURL),
+			"passport_url":         signed,
 			"passport_status":      passportStatus,
 			"passport_reject_note": rejectNote,
 			"passport_verified_at": verifiedAt,
@@ -147,16 +147,19 @@ func passportStatusMessage(status, rejectNote string) string {
 	}
 }
 
-// normalizeUploadPath tolerates rows written before uploads became relative,
-// so an old absolute URL still resolves against the caller's own host.
-func normalizeUploadPath(raw *string) *string {
+// signedFromStored turns whatever's actually in the passport_url column
+// into a fresh signed S3 URL, or nil if it's empty or predates the S3
+// migration (see SignedPassportURL). Exported behavior via
+// upload.SignedPassportURL so other packages that read passport_url
+// straight from the DB (admin listings, a guest's own profile) go through
+// the same signing instead of returning a stale or dead path.
+func signedFromStored(raw *string) *string {
 	if raw == nil || *raw == "" {
 		return nil
 	}
-	v := *raw
-	if i := strings.Index(v, "/uploads/"); i > 0 {
-		v = v[i:]
-		return &v
+	signed := SignedPassportURL(*raw)
+	if signed == "" {
+		return nil
 	}
-	return &v
+	return &signed
 }

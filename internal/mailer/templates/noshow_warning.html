@@ -1,0 +1,12 @@
+<!DOCTYPE html>
+<html><body style="font-family:Arial,sans-serif;color:#2D0F05;max-width:560px;margin:auto;">
+  <h2 style="color:#4A1000;">Your tent is waiting - please respond</h2>
+  <p>Dear {{.GuestName}},</p>
+  <p>Your check-in time for booking <b>{{.BookingRef}}</b> ({{.TentName}}, {{.CheckIn}}) was 11:00 AM, and we have not seen you at your tent or heard from you.</p>
+  <p>According to our Terms and Conditions (attached), you are not at your tent on time and have not responded, so
+     <b>we will be cancelling your booking at {{.CancelBy}} today</b> unless we hear from you.</p>
+  <p>To keep your booking, please call or write to us now, or check in at the desk.</p>
+  {{if .SupportPhone}}<p>Phone: <b>{{.SupportPhone}}</b></p>{{end}}
+  {{if .SupportEmail}}<p>Email: <b>{{.SupportEmail}}</b></p>{{end}}
+  <p>- One Tent</p>
+</body></html>

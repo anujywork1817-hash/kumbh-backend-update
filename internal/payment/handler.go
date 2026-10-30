@@ -16,6 +16,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/kumbh/capsule-booking/internal/mailer"
 	"github.com/kumbh/capsule-booking/internal/notify"
+	"github.com/kumbh/capsule-booking/internal/stay"
 	"github.com/kumbh/capsule-booking/internal/whatsapp"
 	razorpay "github.com/razorpay/razorpay-go"
 )
@@ -272,8 +273,8 @@ func (h *Handler) VerifyPayment(c *gin.Context) {
 			var additionalGuests []AdditionalGuest
 			_ = json.Unmarshal(additionalGuestsRaw, &additionalGuests)
 
-			checkInStr := checkIn.Format("02 Jan 2006")
-			checkOutStr := checkOut.Format("02 Jan 2006")
+			checkInStr := checkIn.Format("02 Jan 2006") + ", " + stay.CheckInLabel
+			checkOutStr := checkOut.Format("02 Jan 2006") + ", " + stay.CheckOutLabel
 			paymentDate := time.Now().Format("02 Jan 2006, 3:04 PM")
 
 			if guestEmail != "" {
@@ -293,9 +294,9 @@ func (h *Handler) VerifyPayment(c *gin.Context) {
 					AmountPaid:       totalAmount,
 					PaymentID:        req.RazorpayPaymentID,
 					PaymentDate:      paymentDate,
-					QRDataURI:        mailer.QRDataURI(qrToken),
 					AdditionalGuests: toMailerGuests(additionalGuests),
 				}
+				emailData.SupportEmail, emailData.SupportPhone = mailer.SupportContact()
 				if err := h.mailer.SendPaymentSuccess(guestEmail, emailData); err != nil {
 					fmt.Printf("Payment email failed for %s: %v\n", guestEmail, err)
 				} else {
@@ -315,7 +316,6 @@ func (h *Handler) VerifyPayment(c *gin.Context) {
 					Nights:           nights,
 					Guests:           guests,
 					AmountPaid:       totalAmount,
-					QRToken:          qrToken,
 					AdditionalGuests: toWhatsAppGuests(additionalGuests),
 				})
 			}

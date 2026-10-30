@@ -198,4 +198,8 @@ export const Admin = {
   approveRefund: (id) => api.post(`/admin/refunds/${id}/approve`),
   rejectRefund: (id, reason) => api.post(`/admin/refunds/${id}/reject`, { reason }),
   retryRefund: (id) => api.post(`/admin/refunds/${id}/retry`),
+
+  lateArrivals: (params) => api.get('/admin/late-arrivals', params),
+  ackLateArrival: (id) => api.post(`/admin/late-arrivals/${id}/ack`),
+  tentCheckinQrs: () => api.get('/admin/tent-checkin-qrs'),
 };

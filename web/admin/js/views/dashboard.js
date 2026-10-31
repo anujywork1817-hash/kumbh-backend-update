@@ -21,8 +21,9 @@ export default {
 
     await load(view, { quiet: false });
 
-    const timer = setInterval(() => {
-      if (!document.body.contains(view)) {
+    clearInterval(window.__dashTimer);
+    const timer = window.__dashTimer = setInterval(() => {
+      if (!location.hash.startsWith('#/dashboard') || !document.body.contains(view)) {
         clearInterval(timer);
         return;
       }
@@ -37,6 +38,7 @@ async function load(view, { quiet }) {
   let res;
   try {
     res = await Admin.dashboard();
+    if (!location.hash.startsWith('#/dashboard')) return; // late response
   } catch (err) {
     // A failed quiet poll leaves the last-good dashboard on screen; only a
     // manual refresh or the initial load shows the error state.

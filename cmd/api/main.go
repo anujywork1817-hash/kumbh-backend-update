@@ -176,6 +176,7 @@ SELECT COALESCE((SELECT value FROM app_settings WHERE key = 'support_email'), ''
 	// the only way to reach one is the signed, short-lived
 	// GET /api/v1/passport/file/:filename route registered below.
 	r.StaticFS("/uploads", blockPassportsFS{http.Dir("./uploads")})
+	r.GET("/passport-files/:name", upload.ServeLocalPassport)
 
 	// ── Admin panel (static SPA, hash-routed) ─────────────────────────────
 	// Served from the API origin so it needs no CORS entry of its own.

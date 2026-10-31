@@ -48,8 +48,9 @@ export default {
 const AUTO_REFRESH_MS = 20000;
 
 function startAutoRefresh(view) {
-  const timer = setInterval(() => {
-    if (!document.body.contains(view)) {
+  clearInterval(window.__bookTimer);
+  const timer = window.__bookTimer = setInterval(() => {
+    if (!location.hash.startsWith('#/bookings') || !document.body.contains(view)) {
       clearInterval(timer);
       return;
     }

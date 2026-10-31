@@ -25,6 +25,9 @@ const passportURLTTL = 15 * time.Minute
 //     that would just 404, so the app can show "please re-upload" instead
 //     of a broken image.
 func SignedPassportURL(rawPath string) string {
+	if u, ok := localPassportURL(rawPath); ok {
+		return u
+	}
 	if rawPath == "" || !isS3Key(rawPath) {
 		return ""
 	}

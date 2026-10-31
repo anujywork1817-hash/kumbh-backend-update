@@ -54,7 +54,7 @@ func (h *Handler) UploadPassport(c *gin.Context) {
 	// DB; SignedPassportURL() mints a fresh presigned S3 URL from it on
 	// every read instead of a permanent public path.
 	filename := fmt.Sprintf("%s_%d%s", userID, time.Now().UnixNano(), ext)
-	key, err := putPassportObject(context.Background(), filename, file, passportContentType(ext))
+	key, err := storePassport(context.Background(), filename, file, passportContentType(ext))
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"success": false, "error": "Failed to upload file"})
 		return
